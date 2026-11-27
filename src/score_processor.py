@@ -1,22 +1,12 @@
 """Process MusicXML scores: parse parts, transpose, export."""
 
 from pathlib import Path
+import re
 import tempfile
 
-from music21 import converter, instrument, interval, midi, stream, key
+from music21 import converter, interval, midi, stream, key
 
-
-BARBERSHOP_PARTS = ["Tenor", "Lead", "Baritone", "Bass"]
-
-PART_ALIASES = {
-    "soprano": "Tenor",
-    "alto": "Lead",
-    "tenor": "Baritone",
-    "bass": "Bass",
-    "baritone": "Baritone",
-    "lead": "Lead",
-    "melody": "Lead",
-}
+from src.voices import BARBERSHOP_PARTS, split_voices
 
 
 def load_score(file_path: str) -> stream.Score:
@@ -24,21 +14,12 @@ def load_score(file_path: str) -> stream.Score:
 
 
 def identify_parts(score: stream.Score) -> dict[str, stream.Part]:
-    """Map score parts to barbershop voice names."""
-    parts = {}
-    for i, part in enumerate(score.parts):
-        name = part.partName or f"Part {i + 1}"
-        normalized = name.strip().lower()
+    """Map the score to barbershop voices (Tenor, Lead, Baritone, Bass).
 
-        if normalized in PART_ALIASES:
-            bbs_name = PART_ALIASES[normalized]
-        elif i < len(BARBERSHOP_PARTS):
-            bbs_name = BARBERSHOP_PARTS[i]
-        else:
-            bbs_name = name
-
-        parts[bbs_name] = part
-    return parts
+    Handles both 4-staff scores and the standard 2-staff layout (Tenor/Lead
+    on one staff, Baritone/Bass on the other); see ``src.voices``.
+    """
+    return split_voices(score).parts
 
 
 def get_key_signature(score: stream.Score) -> key.Key:
@@ -161,6 +142,25 @@ def _find_binary(name: str) -> str | None:
     return None
 
 
+_CHORDMODE_BLOCK = re.compile(r"\\chordmode\s*\{[^}]*\}")
+# musicxml2ly writes plain triads as "c:5" / "c:m5", which current LilyPond
+# prints as power chords ("C5"), dropping the minor quality entirely.
+_CHORD_NAME_FIXES = [
+    (re.compile(r":m5(?=[\s|}])"), ":m"),
+    (re.compile(r":5(?=[\s|}])"), ""),
+]
+
+
+def _fix_chord_names(ly: str) -> str:
+    """Correct musicxml2ly's chord-symbol output inside \\chordmode blocks."""
+    def fix(block: re.Match) -> str:
+        text = block.group(0)
+        for pattern, replacement in _CHORD_NAME_FIXES:
+            text = pattern.sub(replacement, text)
+        return text
+    return _CHORDMODE_BLOCK.sub(fix, ly)
+
+
 def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[Path | None, str]:
     """Export score to PDF. Returns (path, error_detail).
 
@@ -192,6 +192,7 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[P
             if result.returncode != 0:
                 errors.append(f"musicxml2ly: {result.stderr[:500]}")
             elif ly_path.exists():
+                ly_path.write_text(_fix_chord_names(ly_path.read_text()))
                 pdf_stem = str(output_path.with_suffix(""))
                 result = subprocess.run(
                     [lilypond_path, "--pdf", "-o", pdf_stem, str(ly_path)],
