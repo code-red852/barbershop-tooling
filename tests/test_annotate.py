@@ -1,0 +1,107 @@
+import shutil
+
+import pytest
+from music21 import harmony, key
+
+from src.annotate import annotate_score
+from src.chord_analysis import analyze_harmony
+from src.score_processor import score_to_pdf
+from src.voices import split_voices
+from tests.helpers import DEMO_LYRICS, build_score, demo_progression, roundtrip_score
+
+
+@pytest.fixture(scope="module")
+def demo():
+    score = build_score(demo_progression(), lyrics=DEMO_LYRICS, bpm=76)
+    split = split_voices(score)
+    analysis = analyze_harmony(split, key.Key("C"))
+    return score, split, analysis
+
+
+def label_line(part):
+    """Map note offset -> label lyric (the highest-numbered lyric line)."""
+    out = {}
+    for n in part.flatten().notes:
+        if isinstance(n, harmony.Harmony) or not n.lyrics:
+            continue
+        top = max(n.lyrics, key=lambda lyr: lyr.number)
+        out[float(n.offset)] = (top.number, top.text)
+    return out
+
+
+def test_demo_analysis(demo):
+    _, _, analysis = demo
+    assert [s.symbol for s in analysis.changes()] == ["C", "A7", "D7", "G7", "C", "Fm6", "C"]
+    assert analysis.labels["Lead"][0.0] == "5→7"
+    assert analysis.labels["Lead"][9.0] == "p"
+    assert analysis.flagged() == []
+
+
+def test_labels_only_on_the_chosen_part(demo):
+    score, split, analysis = demo
+    out = roundtrip_score(annotate_score(split, analysis, "Lead", score.metadata))
+    parts = {p.partName: p for p in out.parts}
+    assert list(parts) == ["Tenor", "Lead", "Baritone", "Bass"]
+
+    lead = label_line(parts["Lead"])
+    assert lead[0.0] == (2, "5→7")       # original lyric stays on line 1
+    assert lead[9.0] == (2, "p")
+    assert all(num == 2 for num, _ in lead.values())
+
+    for name in ("Tenor", "Baritone", "Bass"):
+        assert label_line(parts[name]) == {}
+
+
+def test_original_lyrics_are_kept(demo):
+    score, split, analysis = demo
+    out = roundtrip_score(annotate_score(split, analysis, "Lead", score.metadata))
+    lead = next(p for p in out.parts if p.partName == "Lead")
+    first = lead.flatten().notes[0]
+    assert [(lyr.number, lyr.text) for lyr in first.lyrics] == [(1, "Oh"), (2, "5→7")]
+
+
+def test_all_parts_labeled(demo):
+    score, split, analysis = demo
+    out = roundtrip_score(annotate_score(split, analysis, "All", score.metadata))
+    for p in out.parts:
+        assert label_line(p), p.partName
+
+
+def test_chord_symbols_above_the_top_staff(demo):
+    score, split, analysis = demo
+    out = roundtrip_score(annotate_score(split, analysis, "Bass", score.metadata))
+    symbols = [(float(cs.getOffsetInHierarchy(out.parts[0])), cs.figure)
+               for cs in out.parts[0].recurse().getElementsByClass(harmony.ChordSymbol)]
+    assert symbols == [(0.0, "C"), (2.0, "A7"), (4.0, "D7"), (6.0, "G7"),
+                       (8.0, "C"), (12.0, "Fm6"), (14.0, "C")]
+    for p in out.parts[1:]:
+        assert not p.recurse().getElementsByClass(harmony.ChordSymbol)
+
+
+@pytest.mark.skipif(not (shutil.which("lilypond") and shutil.which("musicxml2ly")),
+                    reason="LilyPond not installed")
+def test_annotated_score_renders_to_pdf(demo, tmp_path):
+    score, split, analysis = demo
+    pdf, error = score_to_pdf(annotate_score(split, analysis, "Lead", score.metadata),
+                              tmp_path / "demo.pdf")
+    assert pdf is not None, error
+    assert pdf.read_bytes().startswith(b"%PDF")
+
+
+def test_musicxml2ly_triads_are_not_printed_as_power_chords():
+    from src.score_processor import _fix_chord_names
+    ly = "melody = { c4:5 }\nchords = \\chordmode {\n | % 1\n c4:5 a4:m5 g2:7 f2.:5 d4:m7.5- }\n"
+    fixed = _fix_chord_names(ly)
+    assert "c4 a4:m g2:7 f2. d4:m7.5- }" in fixed
+    assert "melody = { c4:5 }" in fixed  # only chordmode blocks are touched
+
+
+def test_rare_chord_types_written_as_text(demo):
+    from music21 import expressions
+    from tests.helpers import homophonic
+    score = build_score(homophonic([("E4", "D4", "G3", "C3", 4)]))  # C add9
+    split = split_voices(score)
+    out = annotate_score(split, analyze_harmony(split, key.Key("C")), "Lead")
+    texts = [t.content for t in out.parts[0].recurse().getElementsByClass(expressions.TextExpression)]
+    assert texts == ["Cadd9"]
+    assert not out.parts[0].recurse().getElementsByClass(harmony.ChordSymbol)
