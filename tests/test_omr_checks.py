@@ -14,7 +14,7 @@ from music21 import clef, key, meter, note, stream
 from src import pdf_parser
 from src.chord_analysis import analyze_harmony
 from src.voices import split_voices
-from tests.helpers import roundtrip_score
+from tests.helpers import build_score, demo_progression, roundtrip_score
 
 # One bar = (upper voice line, lower voice line); a line is [(pitch|None, ql)].
 C_MAJOR = ([("E4", 4)], [("C4", 4)]), ([("G3", 4)], [("C3", 4)])
@@ -182,3 +182,61 @@ def test_omr_failure_message_skips_jvm_noise(tmp_path, monkeypatch):
 
 def test_sheet_ranges():
     assert pdf_parser._sheet_ranges([1, 2, 3, 5, 7, 8]) == ["1-3", "5", "7-8"]
+
+
+def _split_system_score():
+    """Audiveris output where system 1's two staves came out as two systems.
+
+    Printed: 4 bars on 2 staves (2 per system).  OMR: part 1 has hidden
+    rests for 4 bars, then its music; part 2 has the upper staff's 2 bars,
+    then the lower staff's 2 bars, then its own music.
+    """
+    from music21 import layout, meter, note
+    def bar(number, pitch=None, new_system=False, clf=None):
+        m = stream.Measure(number=number)
+        if number == 1:
+            m.insert(0, meter.TimeSignature("4/4"))
+        if clf is not None:
+            m.insert(0, clf)
+        if new_system:
+            m.insert(0, layout.SystemLayout(isNew=True))
+        m.append(note.Note(pitch, quarterLength=4) if pitch else note.Rest(quarterLength=4))
+        return m
+    top, bottom = stream.Part(), stream.Part()
+    for m in [bar(1, clf=clef.Treble8vbClef()), bar(2), bar(3, new_system=True), bar(4),
+              bar(5, "E4", new_system=True), bar(6, "E4")]:
+        top.append(m)
+    for m in [bar(1, "D4", clf=clef.Treble8vbClef()), bar(2, "D4"),
+              bar(3, "G3", new_system=True, clf=clef.BassClef()), bar(4, "G3"),
+              bar(5, "C3", new_system=True), bar(6, "C3")]:
+        bottom.append(m)
+    score = stream.Score()
+    score.insert(0, top)
+    score.insert(0, bottom)
+    return score
+
+
+def test_staves_read_as_separate_systems_are_merged_back():
+    from src.omr_repair import merge_split_systems
+    score = _split_system_score()
+    messages = merge_split_systems(score)
+    assert len(messages) == 1 and "bars 1–2" in messages[0]
+    top, bottom = score.parts
+    def content(part):
+        return [(m.number, float(m.offset), [n.nameWithOctave for n in m.recurse().notes])
+                for m in part.getElementsByClass(stream.Measure)]
+    assert content(top) == [(1, 0.0, ["D4"]), (2, 4.0, ["D4"]), (3, 8.0, ["E4"]), (4, 12.0, ["E4"])]
+    assert content(bottom) == [(1, 0.0, ["G3"]), (2, 4.0, ["G3"]), (3, 8.0, ["C3"]), (4, 12.0, ["C3"])]
+    first_bass_bar = bottom.getElementsByClass(stream.Measure).first()
+    assert first_bass_bar.getElementsByClass(clef.Clef).first().sign == "F"
+    split = split_voices(score)
+    assert split.alerts == []
+    assert [n.nameWithOctave for n in split.parts["Lead"].recurse().notes] == ["D4", "D4", "E4", "E4"]
+
+
+def test_normal_scores_are_left_alone():
+    from src.omr_repair import merge_split_systems
+    score = build_score(demo_progression())
+    before = [len(p.getElementsByClass(stream.Measure)) for p in score.parts]
+    assert merge_split_systems(score) == []
+    assert [len(p.getElementsByClass(stream.Measure)) for p in score.parts] == before

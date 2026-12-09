@@ -7,6 +7,7 @@ import streamlit as st
 
 from music21 import metadata
 
+from src.omr_repair import merge_split_systems
 from src.pdf_parser import run_omr, pdf_to_images, check_audiveris_installed
 from src.score_processor import (
     load_score,
@@ -120,7 +121,11 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
                 if omr.skipped_pages:
                     pages = ", ".join(str(p) for p in omr.skipped_pages)
                     st.info(f"Skipped page(s) {pages}: no music found there (e.g. notes or lyrics pages).")
-                return _parse_score(omr.path)
+                score = _parse_score(omr.path)
+                if score is not None:
+                    for message in merge_split_systems(score):
+                        st.info(message)
+                return score
             except Exception as e:
                 st.error(f"OMR failed: {e}")
                 return None
