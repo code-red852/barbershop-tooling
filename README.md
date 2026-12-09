@@ -21,6 +21,13 @@ Generic chord detection (e.g. `music21`'s `Chord.root()`, or MuseScore's Chord I
 Known limitations:
 
 - **OMR errors give confidently wrong labels.** If Audiveris misreads a note so that it still forms a believable chord (a missed flat turning C7 into Cmaj7), nothing gets flagged. Only chords that look odd are flagged. Check results from PDF input against the sheet music.
+- **OMR rhythm and layout errors are caught, not fixed.** On real barbershop PDFs, Audiveris often misreads rhythms so a bar no longer fills its time signature, and it sometimes loses a clef and mixes up staves, which shifts every measure number after it. The tool checks for both:
+  - It removes the one safe-to-undo pattern, a stray rest at the start of a bar.
+  - It flags chords in bars that don't add up with `?`.
+  - It shows a warning when the staves look mixed up.
+
+  It can't reconstruct the music. Pages without music (performance notes, lyrics) are skipped automatically.
+- **Lyrics need Audiveris OCR languages.** Without Tesseract language data, Audiveris reads no lyrics and may turn lyric letters into stray dynamics ("p", "f").
 - **A misread key signature shifts every chord name.** The key used is shown at the top of the results.
 - The "bass sings the root" convention will sometimes disagree with what the arranger meant. Truly ambiguous chords are flagged with `?`.
 - Swipes, echoes, and two parts moving in parallel passing tones are only partly handled.

@@ -20,7 +20,7 @@ import copy
 import re
 from dataclasses import dataclass, field
 
-from music21 import chord, harmony, note, stream, tempo
+from music21 import chord, clef, harmony, note, stream, tempo
 
 BARBERSHOP_PARTS = ["Tenor", "Lead", "Baritone", "Bass"]
 
@@ -44,6 +44,12 @@ class VoiceSplit:
     warnings: list[str] = field(default_factory=list)
     # Chord symbols already written in the score: (absolute offset, symbol).
     chord_symbols: list[tuple[float, harmony.ChordSymbol]] = field(default_factory=list)
+    # Measures whose notes look misread (rhythm doesn't fill the bar, staff
+    # confusion); chords found there shouldn't be trusted.
+    suspect_measures: set[int] = field(default_factory=set)
+    # Problems serious enough to show up front (e.g. staves mixed up by OMR,
+    # so measure numbers may not match the printed score).
+    alerts: list[str] = field(default_factory=list)
 
 
 def split_voices(score: stream.Score) -> VoiceSplit:
@@ -55,6 +61,12 @@ def split_voices(score: stream.Score) -> VoiceSplit:
     if not staves:
         return VoiceSplit({}, "unrecognized", ["Score contains no notes."], chord_symbols)
 
+    suspect: set[int] = set()
+    alerts: list[str] = []
+    for i, staff in enumerate(staves[:4]):
+        _check_clefs(staff, _staff_label(staff, i), alerts, suspect)
+    _check_staff_agreement(staves[:4], warnings, suspect)
+
     measure_offsets = [m.offset for m in staves[0].getElementsByClass(stream.Measure)]
 
     if len(staves) >= 4:
@@ -65,18 +77,18 @@ def split_voices(score: stream.Score) -> VoiceSplit:
         parts = {}
         for staff, name in zip(staves[:4], names):
             which = "bottom" if name == "Bass" else "top"
-            parts[name] = _extract_single_line(staff, name, which, measure_offsets, warnings)
-        return VoiceSplit(_ordered(parts), "4-staff", warnings, chord_symbols)
+            parts[name] = _extract_single_line(staff, name, which, measure_offsets, warnings, suspect)
+        return VoiceSplit(_ordered(parts), "4-staff", warnings, chord_symbols, suspect, alerts)
 
     if len(staves) == 2:
         top, bottom = staves
         if _average_ps(top) < _average_ps(bottom):
             warnings.append("The first staff sounds lower than the second; swapped them.")
             top, bottom = bottom, top
-        tenor, lead = _split_staff(top, "Tenor", "Lead", measure_offsets, warnings)
-        bari, bass = _split_staff(bottom, "Baritone", "Bass", measure_offsets, warnings)
+        tenor, lead = _split_staff(top, "Tenor", "Lead", measure_offsets, warnings, suspect)
+        bari, bass = _split_staff(bottom, "Baritone", "Bass", measure_offsets, warnings, suspect)
         parts = {"Tenor": tenor, "Lead": lead, "Baritone": bari, "Bass": bass}
-        return VoiceSplit(parts, "2-staff", warnings, chord_symbols)
+        return VoiceSplit(parts, "2-staff", warnings, chord_symbols, suspect, alerts)
 
     if len(staves) == 3:
         # One staff carries two voices; split the busiest one.
@@ -91,13 +103,13 @@ def split_voices(score: stream.Score) -> VoiceSplit:
             if i == double:
                 upper, lower = next(names), next(names)
                 parts[upper], parts[lower] = _split_staff(
-                    staff, upper, lower, measure_offsets, warnings
+                    staff, upper, lower, measure_offsets, warnings, suspect
                 )
             else:
                 name = next(names)
                 which = "bottom" if name == "Bass" else "top"
-                parts[name] = _extract_single_line(staff, name, which, measure_offsets, warnings)
-        return VoiceSplit(_ordered(parts), "3-staff", warnings, chord_symbols)
+                parts[name] = _extract_single_line(staff, name, which, measure_offsets, warnings, suspect)
+        return VoiceSplit(_ordered(parts), "3-staff", warnings, chord_symbols, suspect, alerts)
 
     # One staff: can't tell the parts apart reliably.
     warnings.append(
@@ -105,8 +117,8 @@ def split_voices(score: stream.Score) -> VoiceSplit:
         "Export the arrangement with 2 or 4 staves."
     )
     name = BARBERSHOP_PARTS[0]
-    parts = {name: _extract_single_line(staves[0], name, "top", measure_offsets, warnings)}
-    return VoiceSplit(parts, "unrecognized", warnings, chord_symbols)
+    parts = {name: _extract_single_line(staves[0], name, "top", measure_offsets, warnings, suspect)}
+    return VoiceSplit(parts, "unrecognized", warnings, chord_symbols, suspect, alerts)
 
 
 # --------------------------------------------------------------------------
@@ -135,8 +147,15 @@ def _voice_from_name(name: str | None) -> str | None:
     return _NAME_TOKENS.get(tokens[0])
 
 
+# Names OMR tools and notation programs give staves they couldn't name.
+_PLACEHOLDER_NAMES = {"voice", "staff", "part", "music21 part", "piano", "p1", "p2"}
+
+
 def _staff_label(staff: stream.Part, index: int) -> str:
-    return f"'{staff.partName}'" if staff.partName else f"staff {index + 1}"
+    name = (staff.partName or "").strip()
+    if name and name.lower() not in _PLACEHOLDER_NAMES and not re.fullmatch(r"(voice|staff|part)\s*\d+", name.lower()):
+        return f"'{name}'"
+    return f"Staff {index + 1}"
 
 
 def _ordered(parts: dict[str, stream.Part]) -> dict[str, stream.Part]:
@@ -262,16 +281,18 @@ def _place(part: stream.Part, m: stream.Measure, index: int, source: stream.Meas
 
 
 def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
-                 measure_offsets: list[float], warnings: list[str]) -> tuple[stream.Part, stream.Part]:
+                 measure_offsets: list[float], warnings: list[str],
+                 suspect: set[int]) -> tuple[stream.Part, stream.Part]:
     """Split a two-part staff into its upper and lower voices."""
     upper = _new_part(staff, upper_name)
     lower = _new_part(staff, lower_name)
     unison, crowded, extra_voices = [], [], []
+    rhythm = _RhythmLog()
+    measures = list(staff.getElementsByClass(stream.Measure))
 
-    for index, m in enumerate(staff.getElementsByClass(stream.Measure)):
+    for index, m in enumerate(measures):
         mu, ml = _new_measure_like(m), _new_measure_like(m)
-        length = _measure_length(m)
-        lines = _measure_lines(m)
+        lines, length = _checked_lines(measures, index, rhythm)
         up_events, low_events = [], []
 
         if len(lines) >= 2:
@@ -296,6 +317,7 @@ def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
         _place(lower, ml, index, m, measure_offsets)
 
     pair = f"{upper_name}/{lower_name}"
+    rhythm.report(f"{pair} staff", warnings, suspect)
     if unison:
         warnings.append(
             f"{pair} staff, {_ranges(unison)}: single line treated as unison "
@@ -309,13 +331,16 @@ def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
 
 
 def _extract_single_line(staff: stream.Part, name: str, which: str,
-                         measure_offsets: list[float], warnings: list[str]) -> stream.Part:
+                         measure_offsets: list[float], warnings: list[str],
+                         suspect: set[int]) -> stream.Part:
     """Copy a one-part staff, reducing any divisi to a single line."""
     part = _new_part(staff, name)
     divisi = []
-    for index, m in enumerate(staff.getElementsByClass(stream.Measure)):
+    rhythm = _RhythmLog()
+    measures = list(staff.getElementsByClass(stream.Measure))
+    for index, m in enumerate(measures):
         new_m = _new_measure_like(m)
-        lines = _measure_lines(m)
+        lines, length = _checked_lines(measures, index, rhythm)
         if len(lines) > 1:
             divisi.append(m.number)
             lines.sort(key=_voice_sort_key)
@@ -326,14 +351,149 @@ def _extract_single_line(staff: stream.Part, name: str, which: str,
                 if isinstance(e, chord.Chord) and len(e.pitches) > 1:
                     divisi.append(m.number)
                 events.append((o, _pick(e, which)))
-        _fill(new_m, events, _measure_length(m))
+        _fill(new_m, events, length)
         _place(part, new_m, index, m, measure_offsets)
+    rhythm.report(name, warnings, suspect)
     if divisi:
         warnings.append(
             f"{name}, {_ranges(sorted(set(divisi)))}: divisi or chords; kept the "
             f"{'lowest' if which == 'bottom' else 'highest'} note."
         )
     return part
+
+
+# --------------------------------------------------------------------------
+# OMR sanity checks
+# --------------------------------------------------------------------------
+
+@dataclass
+class _RhythmLog:
+    repaired: list[int | None] = field(default_factory=list)
+    broken: list[int | None] = field(default_factory=list)
+
+    def report(self, label: str, warnings: list[str], suspect: set[int]) -> None:
+        if self.repaired:
+            warnings.append(
+                f"{label}, {_ranges(self.repaired)}: removed a stray rest at the start "
+                "that made the bar too long (a typical OMR misread)."
+            )
+        if self.broken:
+            warnings.append(
+                f"{label}, {_ranges(self.broken)}: the notes don't add up to the time "
+                "signature (rhythm probably misread), so chords there may be wrong."
+            )
+            suspect.update(n for n in self.broken if n is not None)
+
+
+def _checked_lines(measures: list[stream.Measure], index: int, log: _RhythmLog):
+    """The measure's lines and length, with bar-length problems repaired or logged.
+
+    OMR often misreads a rhythm so a bar no longer fills its time signature.
+    One pattern is safe to undo: a bar that is too long by exactly some
+    silence at the start of every voice (a stray rest).  Anything else is
+    left alone and logged, so the analysis can mark those measures doubtful.
+    """
+    m = measures[index]
+    lines = _measure_lines(m)
+    status, length = _rhythm_status(measures, index)
+    if status == "repair":
+        excess = _measure_length(m) - length
+        lines = [(vid, [(o - excess, e) for o, e in events if o >= excess - _EPS])
+                 for vid, events in lines]
+        log.repaired.append(m.number)
+    elif status == "broken":
+        log.broken.append(m.number)
+    return lines, length
+
+
+def _rhythm_status(measures: list[stream.Measure], index: int) -> tuple[str, float]:
+    """("ok" | "repair" | "broken", length the bar should have after repair)."""
+    m = measures[index]
+    length = _measure_length(m)
+    bar = _bar_length(m)
+    lines = _measure_lines(m)
+    if bar is None or not lines or abs(length - bar) < _EPS:
+        return "ok", length
+    if length > bar:
+        excess = length - bar
+        if all(_leading_silence(events) >= excess - _EPS for _, events in lines):
+            return "repair", bar
+        return "broken", length
+    # Too short.  Fine for a pickup, a final bar, or a bar split in two
+    # (e.g. at a section break) whose halves add up to one full bar.
+    # (paddingLeft is no help here: music21 sets it for any bar the file
+    # marks as implicit, and OMR marks every short bar that way.)
+    if index == 0 or index == len(measures) - 1:
+        return "ok", length
+    for j in (index - 1, index + 1):
+        if 0 <= j < len(measures):
+            other = _measure_length(measures[j])
+            if other < bar - _EPS and abs(other + length - bar) < _EPS:
+                return "ok", length
+    return "broken", length
+
+
+def _check_staff_agreement(staves: list[stream.Part], warnings: list[str],
+                           suspect: set[int]) -> None:
+    """Flag bars whose length differs between staves (after safe repairs)."""
+    if len(staves) < 2:
+        return
+    per_staff = [list(s.getElementsByClass(stream.Measure)) for s in staves]
+    disagree = []
+    for i in range(min(len(ms) for ms in per_staff)):
+        statuses = [_rhythm_status(ms, i) for ms in per_staff]
+        if any(st == "broken" for st, _ in statuses):
+            continue  # already reported for that staff
+        if len({round(length, 4) for _, length in statuses}) > 1:
+            disagree.append(per_staff[0][i].number)
+    if disagree:
+        warnings.append(
+            f"{_ranges(disagree)}: the staves don't agree on how long the bar is "
+            "(rhythm probably misread), so chords there may be wrong."
+        )
+        suspect.update(n for n in disagree if n is not None)
+
+
+def _bar_length(m: stream.Measure) -> float | None:
+    try:
+        return float(m.barDuration.quarterLength)
+    except Exception:  # no time signature anywhere
+        return None
+
+
+def _leading_silence(events: list[tuple[float, note.GeneralNote]]) -> float:
+    """How long a line is silent at the start of the bar."""
+    for off, e in sorted(events, key=lambda x: x[0]):
+        if not e.isRest:
+            return off
+    return float("inf")
+
+
+def _check_clefs(staff: stream.Part, label: str, warnings: list[str], suspect: set[int]) -> None:
+    """Flag a staff that switches between treble and bass clef.
+
+    In barbershop each staff keeps one clef, so a switch almost always means
+    the OMR lost a clef and merged or swapped staves, which also shifts the
+    measure numbers after it.
+    """
+    kinds: list[tuple[int | None, str]] = []
+    current = None
+    for m in staff.getElementsByClass(stream.Measure):
+        for c in m.recurse().getElementsByClass(clef.Clef):
+            current = {"G": "treble", "F": "bass"}.get(c.sign, current)
+        if current is not None:
+            kinds.append((m.number, current))
+    counts = {k: sum(1 for _, x in kinds if x == k) for k in ("treble", "bass")}
+    if not counts["treble"] or not counts["bass"]:
+        return
+    minority = min(counts, key=counts.get)
+    odd = [n for n, k in kinds if k == minority]
+    suspect.update(n for n in odd if n is not None)
+    warnings.append(
+        f"{label} switches to {minority} clef in {_ranges(odd)}. In a barbershop score "
+        "that usually means the OMR lost a clef and mixed up staves, so measure numbers "
+        "after that point may be shifted. Compare the result with the original."
+    )
 
 
 # --------------------------------------------------------------------------

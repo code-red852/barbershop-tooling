@@ -5,7 +5,9 @@ from pathlib import Path
 
 import streamlit as st
 
-from src.pdf_parser import pdf_to_musicxml, pdf_to_images, check_audiveris_installed
+from music21 import metadata
+
+from src.pdf_parser import run_omr, pdf_to_images, check_audiveris_installed
 from src.score_processor import (
     load_score,
     get_key_signature,
@@ -114,8 +116,11 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
 
         with st.spinner("Running optical music recognition..."):
             try:
-                mxml_path = pdf_to_musicxml(str(input_path), tmpdir)
-                return _parse_score(mxml_path)
+                omr = run_omr(str(input_path), tmpdir)
+                if omr.skipped_pages:
+                    pages = ", ".join(str(p) for p in omr.skipped_pages)
+                    st.info(f"Skipped page(s) {pages}: no music found there (e.g. notes or lyrics pages).")
+                return _parse_score(omr.path)
             except Exception as e:
                 st.error(f"OMR failed: {e}")
                 return None
@@ -128,6 +133,11 @@ def _parse_score(path: Path):
     with st.spinner("Parsing score..."):
         try:
             score = load_score(str(path))
+            # OMR output has no title; the file name beats "Untitled" on exports.
+            if score.metadata is None:
+                score.insert(0, metadata.Metadata())
+            if not score.metadata.title or score.metadata.title.startswith("Music21"):
+                score.metadata.title = Path(path).stem.replace("_", " ")
             st.success("Score loaded successfully!")
             return score
         except Exception as e:
@@ -155,6 +165,8 @@ def _display_score_info(score):
     for name, part in parts.items():
         note_count = len(part.flatten().notes)
         st.markdown(f"- **{name}**: {note_count} notes")
+    for alert in split.alerts:
+        st.warning(alert)
     if split.warnings:
         with st.expander(f"⚠️ {len(split.warnings)} note(s) about how the parts were separated"):
             for w in split.warnings:

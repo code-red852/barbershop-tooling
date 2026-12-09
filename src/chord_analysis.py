@@ -199,7 +199,20 @@ def analyze_harmony(split: VoiceSplit, key_hint: m21key.Key | None = None,
         prev, prev_count = sl, len(sounding)
 
     _resolve_from_next(slices, pending_next)
+    _mark_suspect(slices, split.suspect_measures)
     return HarmonyAnalysis(slices, _note_labels(slices, segments))
+
+
+_SUSPECT_REASON = "notes in this measure look misread (rhythm or staves); check against the original"
+
+
+def _mark_suspect(slices: list[HarmonySlice], measures: set[int]) -> None:
+    """Chords built from notes the splitter thinks the OMR misread can't be trusted."""
+    for sl in slices:
+        if sl.measure in measures and sl.pitches:
+            sl.confidence = "low"
+            sl.reason = _SUSPECT_REASON + (f"; {sl.reason}" if sl.reason else "")
+            sl.doubtful = frozenset(sl.pitches)
 
 
 # --------------------------------------------------------------------------

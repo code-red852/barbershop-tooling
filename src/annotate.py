@@ -59,8 +59,8 @@ def _metadata(source: metadata.Metadata | None, which: str) -> metadata.Metadata
     title = source.title if source is not None else None
     md.title = title if title and title not in _PLACEHOLDERS else "Untitled"
     composer = source.composer if source is not None else None
-    if composer and composer not in _PLACEHOLDERS:
-        md.composer = composer
+    # An empty string, not None: music21 writes "Music21" for a missing composer.
+    md.composer = composer if composer and composer not in _PLACEHOLDERS else ""
     part = "all parts" if which == "All" else which
     md.movementName = f"Chord roles, {part}: {SHORT_LEGEND}"
     return md

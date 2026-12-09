@@ -1,10 +1,11 @@
 """Process MusicXML scores: parse parts, transpose, export."""
 
+import copy
 from pathlib import Path
 import re
 import tempfile
 
-from music21 import converter, interval, midi, stream, key
+from music21 import converter, interval, midi, note, stream, key
 
 from src.voices import BARBERSHOP_PARTS, split_voices
 
@@ -148,6 +149,8 @@ _CHORDMODE_BLOCK = re.compile(r"\\chordmode\s*\{[^}]*\}")
 _CHORD_NAME_FIXES = [
     (re.compile(r":m5(?=[\s|}])"), ":m"),
     (re.compile(r":5(?=[\s|}])"), ""),
+    (re.compile(r":dim5(?=[\s|}])"), ":dim"),   # else printed "C♭5"
+    (re.compile(r":aug5(?=[\s|}])"), ":aug"),   # else printed "C♯5"
 ]
 
 
@@ -161,6 +164,54 @@ def _fix_chord_names(ly: str) -> str:
     return _CHORDMODE_BLOCK.sub(fix, ly)
 
 
+def _align_harmony_to_onsets(score: stream.Score) -> stream.Score:
+    """Copy of ``score`` where every chord symbol starts together with a note or rest.
+
+    musicxml2ly ignores the <offset> of a <harmony> element and attaches it to
+    the next note in that staff.  A chord that changes while the staff holds a
+    note or rests (common: the tenor holds while the others move) would be
+    drawn late, sometimes bars late.  Splitting the held note (tied) or rest
+    at each chord change keeps the PDF's chord names where they belong.  Only
+    the engraving copy is changed; MusicXML downloads keep the original notes.
+    """
+    from music21 import harmony as m21harmony
+    from music21 import expressions
+
+    if not any(score.recurse().getElementsByClass((m21harmony.ChordSymbol, expressions.TextExpression))):
+        return score
+    out = copy.deepcopy(score)
+    for m in out.recurse().getElementsByClass(stream.Measure):
+        changes = sorted({float(e.offset) for e in m.getElementsByClass(
+            (m21harmony.ChordSymbol, expressions.TextExpression))})
+        for t in changes:
+            for n in list(m.getElementsByClass(note.GeneralNote)):
+                if isinstance(n, m21harmony.Harmony):
+                    continue
+                start, end = float(n.offset), float(n.offset + n.quarterLength)
+                if start + 1e-6 < t < end - 1e-6:
+                    if not (_binary(t - start) and _binary(end - t)):
+                        break  # e.g. inside a tuplet: LilyPond can't write the halves
+                    try:
+                        first, second = n.splitAtQuarterLength(t - start)
+                    except Exception:
+                        break  # unsplittable duration: leave it
+                    second.lyrics = []
+                    if second.isRest:
+                        second.expressions = []
+                    m.remove(n)
+                    m.insert(start, first)
+                    m.insert(t, second)
+                    break
+    return out
+
+
+def _binary(ql: float) -> bool:
+    """A length writable as plain (dotted/tied) notes: k / 2**n quarters."""
+    from fractions import Fraction
+    d = Fraction(ql).limit_denominator(64).denominator
+    return d & (d - 1) == 0
+
+
 def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[Path | None, str]:
     """Export score to PDF. Returns (path, error_detail).
 
@@ -172,6 +223,8 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[P
     if output_path is None:
         output_path = Path(tempfile.mktemp(suffix=".pdf", prefix="barbershop_"))
     output_path = Path(output_path)
+    if output_path.suffix.lower() != ".pdf":
+        output_path = output_path.with_name(output_path.name + ".pdf")
     errors = []
 
     lilypond_path = _find_lilypond()
@@ -180,7 +233,7 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[P
     if lilypond_path and musicxml2ly_path:
         try:
             mxml_path = Path(tempfile.mktemp(suffix=".musicxml", prefix="barbershop_"))
-            score.write("musicxml", fp=str(mxml_path))
+            _align_harmony_to_onsets(score).write("musicxml", fp=str(mxml_path))
 
             ly_path = mxml_path.with_suffix(".ly")
             result = subprocess.run(
