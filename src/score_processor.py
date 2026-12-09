@@ -1,22 +1,13 @@
 """Process MusicXML scores: parse parts, transpose, export."""
 
+import copy
 from pathlib import Path
+import re
 import tempfile
 
-from music21 import converter, instrument, interval, midi, stream, key
+from music21 import converter, interval, midi, note, stream, key
 
-
-BARBERSHOP_PARTS = ["Tenor", "Lead", "Baritone", "Bass"]
-
-PART_ALIASES = {
-    "soprano": "Tenor",
-    "alto": "Lead",
-    "tenor": "Baritone",
-    "bass": "Bass",
-    "baritone": "Baritone",
-    "lead": "Lead",
-    "melody": "Lead",
-}
+from src.voices import BARBERSHOP_PARTS, split_voices
 
 
 def load_score(file_path: str) -> stream.Score:
@@ -24,21 +15,12 @@ def load_score(file_path: str) -> stream.Score:
 
 
 def identify_parts(score: stream.Score) -> dict[str, stream.Part]:
-    """Map score parts to barbershop voice names."""
-    parts = {}
-    for i, part in enumerate(score.parts):
-        name = part.partName or f"Part {i + 1}"
-        normalized = name.strip().lower()
+    """Map the score to barbershop voices (Tenor, Lead, Baritone, Bass).
 
-        if normalized in PART_ALIASES:
-            bbs_name = PART_ALIASES[normalized]
-        elif i < len(BARBERSHOP_PARTS):
-            bbs_name = BARBERSHOP_PARTS[i]
-        else:
-            bbs_name = name
-
-        parts[bbs_name] = part
-    return parts
+    Handles both 4-staff scores and the standard 2-staff layout (Tenor/Lead
+    on one staff, Baritone/Bass on the other); see ``src.voices``.
+    """
+    return split_voices(score).parts
 
 
 def get_key_signature(score: stream.Score) -> key.Key:
@@ -161,49 +143,141 @@ def _find_binary(name: str) -> str | None:
     return None
 
 
-def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[Path | None, str]:
+_CHORDMODE_BLOCK = re.compile(r"\\chordmode\s*\{[^}]*\}")
+# musicxml2ly writes plain triads as "c:5" / "c:m5", which current LilyPond
+# prints as power chords ("C5"), dropping the minor quality entirely.
+_CHORD_NAME_FIXES = [
+    (re.compile(r":m5(?=[\s|}])"), ":m"),
+    (re.compile(r":5(?=[\s|}])"), ""),
+    (re.compile(r":dim5(?=[\s|}])"), ":dim"),   # else printed "C♭5"
+    (re.compile(r":aug5(?=[\s|}])"), ":aug"),   # else printed "C♯5"
+]
+
+
+def _fix_chord_names(ly: str) -> str:
+    """Correct musicxml2ly's chord-symbol output inside \\chordmode blocks."""
+    def fix(block: re.Match) -> str:
+        text = block.group(0)
+        for pattern, replacement in _CHORD_NAME_FIXES:
+            text = pattern.sub(replacement, text)
+        return text
+    return _CHORDMODE_BLOCK.sub(fix, ly)
+
+
+def _without_chord_labels(score: stream.Score) -> stream.Score:
+    """Engraving copy without chord symbols (a chord track replaces them)."""
+    from music21 import harmony as m21harmony
+    from src.annotate import CHORD_LABEL_GROUP
+
+    out = copy.deepcopy(score)
+    for e in list(out.recurse()):
+        if isinstance(e, m21harmony.Harmony) or CHORD_LABEL_GROUP in e.groups:
+            e.activeSite.remove(e)
+    return out
+
+
+_STANZA = re.compile(r'\\set stanza = "[^"]*" ')
+_UPPER_VOICE = re.compile(r'\\context Voice = "(\w+)" \{\s*\\voiceOne')
+# musicxml2ly restarts the stanza count per voice; the lyric line number
+# survives only in the variable name ("...VoiceOneLyricsTwo").
+_LYRICS_LINE = re.compile(r'\\new Lyrics \\lyricsto "(\w+)" \{ (?:\\set stanza = "[^"]*" )?\\\w+?Lyrics([A-Z][a-z]+) \}')
+_NUMBER_WORDS = {w: i for i, w in enumerate(
+    "One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve".split(), start=1)}
+
+
+def _study_layout(ly: str, chord_track: str | None, lyrics_above) -> str:
+    """Post-process musicxml2ly output for the chord study score.
+
+    * Upper-voice lyric lines numbered in ``lyrics_above`` (the Tenor's or
+      Bari's labels) go above their staff instead of below it.
+    * The verse number musicxml2ly prints before every lyric line ("1.") goes.
+    * ``chord_track`` (a ChordNames block) is placed above the first staff.
+    """
+    upper_voices = set(_UPPER_VOICE.findall(ly))
+    out_lines, staff, count = [], None, 0
+    for line in ly.splitlines():
+        named = re.search(r'\\context Staff = "([^"]+)"', line)
+        if named:
+            staff = named.group(1)
+        elif re.search(r"\\new Staff\b(?!\s*=)", line):
+            count += 1
+            staff = f"studyStaff{count}"
+            line = re.sub(r"\\new Staff\b", f'\\\\new Staff = "{staff}"', line, count=1)
+        lyr = _LYRICS_LINE.search(line)
+        if (lyr and staff and lyr.group(1) in upper_voices
+                and _NUMBER_WORDS.get(lyr.group(2)) in lyrics_above):
+            line = line.replace("\\new Lyrics", f'\\new Lyrics \\with {{ alignAboveContext = "{staff}" }}', 1)
+        out_lines.append(_STANZA.sub("", line))
+    ly = "\n".join(out_lines) + "\n"
+    # Room for the abbreviated staff names ("Br/Bs") on later systems.
+    ly = ly.replace("\\layout {}", "\\layout { short-indent = 12\\mm }")
+    if chord_track:
+        start = ly.find("\\score {")
+        bracket = ly.find("<<", start)
+        if start >= 0 and bracket >= 0:
+            ly = ly[:bracket + 2] + "\n" + chord_track + ly[bracket + 2:]
+    return ly
+
+
+def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_path,
+             chord_track, lyrics_above) -> str | None:
+    """MusicXML -> LilyPond -> PDF; returns an error message, or None on success."""
+    import subprocess
+
+    mxml_path = tmpdir / "score.musicxml"
+    engraved = _without_chord_labels(score) if chord_track else score
+    engraved.write("musicxml", fp=str(mxml_path))
+    ly_path = mxml_path.with_suffix(".ly")
+    result = subprocess.run([musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode != 0 or not ly_path.exists():
+        return f"musicxml2ly: {result.stderr[:500]}"
+    ly = _fix_chord_names(ly_path.read_text())
+    if chord_track or lyrics_above:
+        ly = _study_layout(ly, chord_track, set(lyrics_above))
+    ly_path.write_text(ly)
+    result = subprocess.run([lilypond_path, "--pdf", "-o", str(output_path.with_suffix("")),
+                             str(ly_path)], capture_output=True, text=True, timeout=120)
+    if output_path.exists():
+        return None
+    return f"lilypond render: {result.stderr[:500]}"
+
+
+def score_to_pdf(score: stream.Score, output_path: str | None = None,
+                 chord_track: str | None = None,
+                 lyrics_above=frozenset()) -> tuple[Path | None, str]:
     """Export score to PDF. Returns (path, error_detail).
 
     Bypasses music21's broken LilyPond converter by exporting MusicXML
     and using LilyPond's own musicxml2ly tool for conversion.
-    """
-    import subprocess
 
+    ``chord_track`` (from ``annotate.study_engraving``) replaces the score's
+    chord symbols: musicxml2ly ignores a chord symbol's position within the
+    bar, pinning it to the next note, and misnames several chord types.
+    ``lyrics_above`` lists lyric line numbers that belong above the staff.
+    """
     if output_path is None:
         output_path = Path(tempfile.mktemp(suffix=".pdf", prefix="barbershop_"))
     output_path = Path(output_path)
+    if output_path.suffix.lower() != ".pdf":
+        output_path = output_path.with_name(output_path.name + ".pdf")
     errors = []
 
     lilypond_path = _find_lilypond()
     musicxml2ly_path = _find_binary("musicxml2ly")
 
     if lilypond_path and musicxml2ly_path:
-        try:
-            mxml_path = Path(tempfile.mktemp(suffix=".musicxml", prefix="barbershop_"))
-            score.write("musicxml", fp=str(mxml_path))
-
-            ly_path = mxml_path.with_suffix(".ly")
-            result = subprocess.run(
-                [musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if result.returncode != 0:
-                errors.append(f"musicxml2ly: {result.stderr[:500]}")
-            elif ly_path.exists():
-                pdf_stem = str(output_path.with_suffix(""))
-                result = subprocess.run(
-                    [lilypond_path, "--pdf", "-o", pdf_stem, str(ly_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if output_path.exists():
-                    return output_path, ""
-                errors.append(f"lilypond render: {result.stderr[:500]}")
-        except Exception as e:
-            errors.append(f"musicxml2ly pipeline: {e}")
+        # Intermediates go in a directory removed afterwards: they hold the
+        # whole score, which is often copyrighted sheet music.
+        with tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
+            try:
+                error = _engrave(score, Path(tmpdir), output_path, lilypond_path,
+                                 musicxml2ly_path, chord_track, lyrics_above)
+            except Exception as e:
+                error = f"musicxml2ly pipeline: {e}"
+        if error is None:
+            return output_path, ""
+        errors.append(error)
     elif lilypond_path and not musicxml2ly_path:
         errors.append("musicxml2ly not found (usually ships with lilypond)")
     else:

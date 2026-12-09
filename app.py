@@ -5,10 +5,12 @@ from pathlib import Path
 
 import streamlit as st
 
-from src.pdf_parser import pdf_to_musicxml, pdf_to_images, check_audiveris_installed
+from music21 import metadata
+
+from src.omr_repair import merge_split_systems
+from src.pdf_parser import run_omr, pdf_to_images, check_audiveris_installed
 from src.score_processor import (
     load_score,
-    identify_parts,
     get_key_signature,
     transpose_score,
     transpose_to_key,
@@ -18,6 +20,9 @@ from src.score_processor import (
     BARBERSHOP_PARTS,
 )
 from src.audio_generator import midi_to_audio
+from src.voices import split_voices
+from src.chord_analysis import analyze_harmony
+from src.annotate import annotate_score, study_engraving, LEGEND
 
 ALL_KEYS = [
     "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
@@ -70,8 +75,11 @@ def main():
         if score is None:
             return
 
+        from_omr = input_path.suffix.lower() == ".pdf" and check_audiveris_installed()
+
         _display_score_info(score)
         score = _handle_transposition(score)
+        _harmony_ui(score, from_omr)
         _generate_tracks_ui(score)
 
 
@@ -109,8 +117,17 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
 
         with st.spinner("Running optical music recognition..."):
             try:
-                mxml_path = pdf_to_musicxml(str(input_path), tmpdir)
-                return _parse_score(mxml_path)
+                mxl, skipped = _cached_omr(input_path.read_bytes(), input_path.stem)
+                if skipped:
+                    pages = ", ".join(str(p) for p in skipped)
+                    st.info(f"Skipped page(s) {pages}: no music found there (e.g. notes or lyrics pages).")
+                mxl_path = Path(tmpdir) / f"{input_path.stem}.mxl"
+                mxl_path.write_bytes(mxl)
+                score = _parse_score(mxl_path)
+                if score is not None:
+                    for message in merge_split_systems(score):
+                        st.info(message)
+                return score
             except Exception as e:
                 st.error(f"OMR failed: {e}")
                 return None
@@ -118,11 +135,30 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
         return _parse_score(input_path)
 
 
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int]]:
+    """OMR result (MXL bytes, skipped pages) for a PDF, computed once per file.
+
+    Streamlit re-runs the script on every click; without this, each click
+    re-ran Audiveris, which takes minutes. Failures raise and aren't cached.
+    """
+    with tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
+        pdf_path = Path(tmpdir) / f"{stem}.pdf"
+        pdf_path.write_bytes(pdf_bytes)
+        omr = run_omr(str(pdf_path), tmpdir)
+        return omr.path.read_bytes(), list(omr.skipped_pages)
+
+
 def _parse_score(path: Path):
     """Parse a MusicXML file into a music21 Score."""
     with st.spinner("Parsing score..."):
         try:
             score = load_score(str(path))
+            # OMR output has no title; the file name beats "Untitled" on exports.
+            if score.metadata is None:
+                score.insert(0, metadata.Metadata())
+            if not score.metadata.title or score.metadata.title.startswith("Music21"):
+                score.metadata.title = Path(path).stem.replace("_", " ")
             st.success("Score loaded successfully!")
             return score
         except Exception as e:
@@ -134,7 +170,8 @@ def _display_score_info(score):
     """Show score metadata and detected parts."""
     st.subheader("🎵 Score Information")
 
-    parts = identify_parts(score)
+    split = split_voices(score)
+    parts = split.parts
     current_key = get_key_signature(score)
 
     col1, col2 = st.columns(2)
@@ -145,10 +182,16 @@ def _display_score_info(score):
         measures = len(score.parts[0].getElementsByClass("Measure")) if score.parts else 0
         st.metric("Measures", measures)
 
-    st.markdown("**Detected parts:**")
+    st.markdown(f"**Detected parts** ({split.layout} layout):")
     for name, part in parts.items():
         note_count = len(part.flatten().notes)
         st.markdown(f"- **{name}**: {note_count} notes")
+    for alert in split.alerts:
+        st.warning(alert)
+    if split.warnings:
+        with st.expander(f"⚠️ {len(split.warnings)} note(s) about how the parts were separated"):
+            for w in split.warnings:
+                st.markdown(f"- {w}")
 
 
 def _handle_transposition(score):
@@ -190,6 +233,154 @@ def _handle_transposition(score):
                     st.success(f"Transposed by {semitones} semitones")
 
     return score
+
+
+HARMONY_PARTS = ["Lead", "Tenor", "Baritone", "Bass", "All"]
+
+
+def _score_signature(score) -> int:
+    """Cheap fingerprint so stale analysis results aren't shown for a changed score."""
+    return hash(tuple(p.nameWithOctave for p in score.pitches))
+
+
+def _harmony_ui(score, from_omr: bool):
+    """Chord analysis: which chord member each part sings."""
+    st.subheader("🎯 Your Part in the Chord")
+    st.caption(
+        "Names the chord at every change and labels each of your notes with its "
+        "chord member: root, 3rd, 5th, 7th, 6th or 9th."
+    )
+    if from_omr:
+        st.warning(
+            "⚠️ This score was read from a PDF by optical music recognition, which often "
+            "misreads notes and accidentals. A misread note gives a wrong label, and only "
+            "chords that *look* odd get flagged, so a believable mistake (say, a missed flat "
+            "turning C7 into Cmaj7) won't be. Check the flagged spots against your sheet "
+            "music. To fix errors: **Export as MusicXML** below, correct the notes in "
+            "MuseScore, and upload the corrected file."
+        )
+
+    col1, col2 = st.columns(2)
+    with col1:
+        part = st.selectbox(
+            "Label which part?",
+            HARMONY_PARTS,
+            format_func=lambda p: "All parts" if p == "All" else p,
+        )
+    with col2:
+        use_symbols = st.checkbox(
+            "Trust chord symbols already in the score",
+            value=True,
+            help=(
+                "If the arranger wrote chord symbols, use them instead of guessing. "
+                "To correct a wrong label, add or fix the symbol in MuseScore and re-upload."
+            ),
+        )
+
+    signature = (_score_signature(score), part, use_symbols, from_omr)
+    if st.button("🎯 Analyze harmony", use_container_width=True):
+        with st.spinner("Analyzing chords..."):
+            try:
+                split = split_voices(score)
+                analysis = analyze_harmony(
+                    split, get_key_signature(score), use_score_symbols=use_symbols
+                )
+                annotated = annotate_score(split, analysis, part, score.metadata,
+                                           clean_markings=from_omr)
+                engraving = study_engraving(split, analysis, part)
+                mxml_path = Path(tempfile.mktemp(suffix=".musicxml", prefix="chord_roles_"))
+                annotated.write("musicxml", fp=str(mxml_path))
+            except Exception as e:
+                st.error(f"Harmony analysis failed: {e}")
+                return
+        st.session_state["harmony"] = {
+            "signature": signature,
+            "split": split,
+            "analysis": analysis,
+            "annotated": annotated,
+            "engraving": engraving,
+            "mxml": mxml_path.read_bytes(),
+            "pdf": None,
+        }
+
+    state = st.session_state.get("harmony")
+    if not state:
+        return
+    if state["signature"] != signature:
+        st.info("The score or settings changed. Click **Analyze harmony** again.")
+        return
+    _show_harmony_results(state, part, score)
+
+
+def _show_harmony_results(state, part, score):
+    analysis = state["analysis"]
+    flagged = analysis.flagged()
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Key used", str(get_key_signature(score)))
+    col2.metric("Chord changes", len(analysis.changes()))
+    col3.metric("Spots to check", len(flagged))
+    st.caption(
+        "If the key is wrong (OMR often misreads key signatures), chord names will be "
+        "off too. Correct it in the score and re-upload."
+    )
+
+    if flagged:
+        with st.expander(f"🔍 {len(flagged)} spot(s) to check", expanded=True):
+            rows = []
+            for sl in flagged:
+                notes = " / ".join(
+                    sl.pitches[v].nameWithOctave.replace("-", "b") if v in sl.pitches else "–"
+                    for v in ("Tenor", "Lead", "Baritone", "Bass")
+                )
+                row = {"Where": sl.where, "Best guess": sl.symbol, "Why": sl.reason,
+                       "Notes (T / L / Br / Bs)": notes}
+                if part != "All":
+                    row[f"{part} label"] = sl.roles.get(part, "–") + ("?" if part in sl.doubtful else "")
+                rows.append(row)
+            st.dataframe(rows, hide_index=True, use_container_width=True)
+    else:
+        st.success("No doubtful chords found.")
+
+    with st.expander("What the labels mean"):
+        st.markdown("\n".join(f"- {item}" for item in LEGEND.split(" · ")))
+        st.markdown(
+            "The study score keeps the usual layout (Tenor/Lead on the top staff, "
+            "Bari/Bass below). Labels go on an extra lyric line: above the staff for "
+            "Tenor and Bari, below it for Lead and Bass. Chord names sit above the top staff."
+        )
+
+    stem = "all_parts" if part == "All" else part.lower()
+    col1, col2 = st.columns(2)
+    with col1:
+        st.download_button(
+            "Download annotated MusicXML",
+            data=state["mxml"],
+            file_name=f"{stem}_chord_roles.musicxml",
+            mime="application/xml",
+            use_container_width=True,
+            key="dl_harmony_mxml",
+        )
+    with col2:
+        if state["pdf"] is None and st.button("Render annotated PDF", use_container_width=True):
+            with st.spinner("Rendering PDF (this may take a moment)..."):
+                try:
+                    pdf_path, error_detail = score_to_pdf(state["annotated"], **state["engraving"])
+                except Exception as e:
+                    pdf_path, error_detail = None, str(e)
+            if pdf_path:
+                state["pdf"] = pdf_path.read_bytes()
+            else:
+                st.error(f"PDF export failed: {error_detail}")
+        if state["pdf"] is not None:
+            st.download_button(
+                "Download annotated PDF",
+                data=state["pdf"],
+                file_name=f"{stem}_chord_roles.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key="dl_harmony_pdf",
+            )
 
 
 def _generate_tracks_ui(score):
