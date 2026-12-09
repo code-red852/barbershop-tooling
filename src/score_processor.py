@@ -219,6 +219,30 @@ def _study_layout(ly: str, chord_track: str | None, lyrics_above) -> str:
     return ly
 
 
+def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_path,
+             chord_track, lyrics_above) -> str | None:
+    """MusicXML -> LilyPond -> PDF; returns an error message, or None on success."""
+    import subprocess
+
+    mxml_path = tmpdir / "score.musicxml"
+    engraved = _without_chord_labels(score) if chord_track else score
+    engraved.write("musicxml", fp=str(mxml_path))
+    ly_path = mxml_path.with_suffix(".ly")
+    result = subprocess.run([musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode != 0 or not ly_path.exists():
+        return f"musicxml2ly: {result.stderr[:500]}"
+    ly = _fix_chord_names(ly_path.read_text())
+    if chord_track or lyrics_above:
+        ly = _study_layout(ly, chord_track, set(lyrics_above))
+    ly_path.write_text(ly)
+    result = subprocess.run([lilypond_path, "--pdf", "-o", str(output_path.with_suffix("")),
+                             str(ly_path)], capture_output=True, text=True, timeout=120)
+    if output_path.exists():
+        return None
+    return f"lilypond render: {result.stderr[:500]}"
+
+
 def score_to_pdf(score: stream.Score, output_path: str | None = None,
                  chord_track: str | None = None,
                  lyrics_above=frozenset()) -> tuple[Path | None, str]:
@@ -232,8 +256,6 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None,
     bar, pinning it to the next note, and misnames several chord types.
     ``lyrics_above`` lists lyric line numbers that belong above the staff.
     """
-    import subprocess
-
     if output_path is None:
         output_path = Path(tempfile.mktemp(suffix=".pdf", prefix="barbershop_"))
     output_path = Path(output_path)
@@ -245,37 +267,17 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None,
     musicxml2ly_path = _find_binary("musicxml2ly")
 
     if lilypond_path and musicxml2ly_path:
-        try:
-            mxml_path = Path(tempfile.mktemp(suffix=".musicxml", prefix="barbershop_"))
-            engraved = _without_chord_labels(score) if chord_track else score
-            engraved.write("musicxml", fp=str(mxml_path))
-
-            ly_path = mxml_path.with_suffix(".ly")
-            result = subprocess.run(
-                [musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if result.returncode != 0:
-                errors.append(f"musicxml2ly: {result.stderr[:500]}")
-            elif ly_path.exists():
-                ly = _fix_chord_names(ly_path.read_text())
-                if chord_track or lyrics_above:
-                    ly = _study_layout(ly, chord_track, set(lyrics_above))
-                ly_path.write_text(ly)
-                pdf_stem = str(output_path.with_suffix(""))
-                result = subprocess.run(
-                    [lilypond_path, "--pdf", "-o", pdf_stem, str(ly_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if output_path.exists():
-                    return output_path, ""
-                errors.append(f"lilypond render: {result.stderr[:500]}")
-        except Exception as e:
-            errors.append(f"musicxml2ly pipeline: {e}")
+        # Intermediates go in a directory removed afterwards: they hold the
+        # whole score, which is often copyrighted sheet music.
+        with tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
+            try:
+                error = _engrave(score, Path(tmpdir), output_path, lilypond_path,
+                                 musicxml2ly_path, chord_track, lyrics_above)
+            except Exception as e:
+                error = f"musicxml2ly pipeline: {e}"
+        if error is None:
+            return output_path, ""
+        errors.append(error)
     elif lilypond_path and not musicxml2ly_path:
         errors.append("musicxml2ly not found (usually ships with lilypond)")
     else:
