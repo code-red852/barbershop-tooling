@@ -117,11 +117,13 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
 
         with st.spinner("Running optical music recognition..."):
             try:
-                omr = run_omr(str(input_path), tmpdir)
-                if omr.skipped_pages:
-                    pages = ", ".join(str(p) for p in omr.skipped_pages)
+                mxl, skipped = _cached_omr(input_path.read_bytes(), input_path.stem)
+                if skipped:
+                    pages = ", ".join(str(p) for p in skipped)
                     st.info(f"Skipped page(s) {pages}: no music found there (e.g. notes or lyrics pages).")
-                score = _parse_score(omr.path)
+                mxl_path = Path(tmpdir) / f"{input_path.stem}.mxl"
+                mxl_path.write_bytes(mxl)
+                score = _parse_score(mxl_path)
                 if score is not None:
                     for message in merge_split_systems(score):
                         st.info(message)
@@ -131,6 +133,20 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
                 return None
     else:
         return _parse_score(input_path)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int]]:
+    """OMR result (MXL bytes, skipped pages) for a PDF, computed once per file.
+
+    Streamlit re-runs the script on every click; without this, each click
+    re-ran Audiveris, which takes minutes. Failures raise and aren't cached.
+    """
+    with tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
+        pdf_path = Path(tmpdir) / f"{stem}.pdf"
+        pdf_path.write_bytes(pdf_bytes)
+        omr = run_omr(str(pdf_path), tmpdir)
+        return omr.path.read_bytes(), list(omr.skipped_pages)
 
 
 def _parse_score(path: Path):
