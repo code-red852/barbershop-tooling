@@ -164,59 +164,73 @@ def _fix_chord_names(ly: str) -> str:
     return _CHORDMODE_BLOCK.sub(fix, ly)
 
 
-def _align_harmony_to_onsets(score: stream.Score) -> stream.Score:
-    """Copy of ``score`` where every chord symbol starts together with a note or rest.
-
-    musicxml2ly ignores the <offset> of a <harmony> element and attaches it to
-    the next note in that staff.  A chord that changes while the staff holds a
-    note or rests (common: the tenor holds while the others move) would be
-    drawn late, sometimes bars late.  Splitting the held note (tied) or rest
-    at each chord change keeps the PDF's chord names where they belong.  Only
-    the engraving copy is changed; MusicXML downloads keep the original notes.
-    """
+def _without_chord_labels(score: stream.Score) -> stream.Score:
+    """Engraving copy without chord symbols (a chord track replaces them)."""
     from music21 import harmony as m21harmony
-    from music21 import expressions
+    from src.annotate import CHORD_LABEL_GROUP
 
-    if not any(score.recurse().getElementsByClass((m21harmony.ChordSymbol, expressions.TextExpression))):
-        return score
     out = copy.deepcopy(score)
-    for m in out.recurse().getElementsByClass(stream.Measure):
-        changes = sorted({float(e.offset) for e in m.getElementsByClass(
-            (m21harmony.ChordSymbol, expressions.TextExpression))})
-        for t in changes:
-            for n in list(m.getElementsByClass(note.GeneralNote)):
-                if isinstance(n, m21harmony.Harmony):
-                    continue
-                start, end = float(n.offset), float(n.offset + n.quarterLength)
-                if start + 1e-6 < t < end - 1e-6:
-                    if not (_binary(t - start) and _binary(end - t)):
-                        break  # e.g. inside a tuplet: LilyPond can't write the halves
-                    try:
-                        first, second = n.splitAtQuarterLength(t - start)
-                    except Exception:
-                        break  # unsplittable duration: leave it
-                    second.lyrics = []
-                    if second.isRest:
-                        second.expressions = []
-                    m.remove(n)
-                    m.insert(start, first)
-                    m.insert(t, second)
-                    break
+    for e in list(out.recurse()):
+        if isinstance(e, m21harmony.Harmony) or CHORD_LABEL_GROUP in e.groups:
+            e.activeSite.remove(e)
     return out
 
 
-def _binary(ql: float) -> bool:
-    """A length writable as plain (dotted/tied) notes: k / 2**n quarters."""
-    from fractions import Fraction
-    d = Fraction(ql).limit_denominator(64).denominator
-    return d & (d - 1) == 0
+_STANZA = re.compile(r'\\set stanza = "[^"]*" ')
+_UPPER_VOICE = re.compile(r'\\context Voice = "(\w+)" \{\s*\\voiceOne')
+# musicxml2ly restarts the stanza count per voice; the lyric line number
+# survives only in the variable name ("...VoiceOneLyricsTwo").
+_LYRICS_LINE = re.compile(r'\\new Lyrics \\lyricsto "(\w+)" \{ (?:\\set stanza = "[^"]*" )?\\\w+?Lyrics([A-Z][a-z]+) \}')
+_NUMBER_WORDS = {w: i for i, w in enumerate(
+    "One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve".split(), start=1)}
 
 
-def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[Path | None, str]:
+def _study_layout(ly: str, chord_track: str | None, lyrics_above) -> str:
+    """Post-process musicxml2ly output for the chord study score.
+
+    * Upper-voice lyric lines numbered in ``lyrics_above`` (the Tenor's or
+      Bari's labels) go above their staff instead of below it.
+    * The verse number musicxml2ly prints before every lyric line ("1.") goes.
+    * ``chord_track`` (a ChordNames block) is placed above the first staff.
+    """
+    upper_voices = set(_UPPER_VOICE.findall(ly))
+    out_lines, staff, count = [], None, 0
+    for line in ly.splitlines():
+        named = re.search(r'\\context Staff = "([^"]+)"', line)
+        if named:
+            staff = named.group(1)
+        elif re.search(r"\\new Staff\b(?!\s*=)", line):
+            count += 1
+            staff = f"studyStaff{count}"
+            line = re.sub(r"\\new Staff\b", f'\\\\new Staff = "{staff}"', line, count=1)
+        lyr = _LYRICS_LINE.search(line)
+        if (lyr and staff and lyr.group(1) in upper_voices
+                and _NUMBER_WORDS.get(lyr.group(2)) in lyrics_above):
+            line = line.replace("\\new Lyrics", f'\\new Lyrics \\with {{ alignAboveContext = "{staff}" }}', 1)
+        out_lines.append(_STANZA.sub("", line))
+    ly = "\n".join(out_lines) + "\n"
+    # Room for the abbreviated staff names ("Br/Bs") on later systems.
+    ly = ly.replace("\\layout {}", "\\layout { short-indent = 12\\mm }")
+    if chord_track:
+        start = ly.find("\\score {")
+        bracket = ly.find("<<", start)
+        if start >= 0 and bracket >= 0:
+            ly = ly[:bracket + 2] + "\n" + chord_track + ly[bracket + 2:]
+    return ly
+
+
+def score_to_pdf(score: stream.Score, output_path: str | None = None,
+                 chord_track: str | None = None,
+                 lyrics_above=frozenset()) -> tuple[Path | None, str]:
     """Export score to PDF. Returns (path, error_detail).
 
     Bypasses music21's broken LilyPond converter by exporting MusicXML
     and using LilyPond's own musicxml2ly tool for conversion.
+
+    ``chord_track`` (from ``annotate.study_engraving``) replaces the score's
+    chord symbols: musicxml2ly ignores a chord symbol's position within the
+    bar, pinning it to the next note, and misnames several chord types.
+    ``lyrics_above`` lists lyric line numbers that belong above the staff.
     """
     import subprocess
 
@@ -233,7 +247,8 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[P
     if lilypond_path and musicxml2ly_path:
         try:
             mxml_path = Path(tempfile.mktemp(suffix=".musicxml", prefix="barbershop_"))
-            _align_harmony_to_onsets(score).write("musicxml", fp=str(mxml_path))
+            engraved = _without_chord_labels(score) if chord_track else score
+            engraved.write("musicxml", fp=str(mxml_path))
 
             ly_path = mxml_path.with_suffix(".ly")
             result = subprocess.run(
@@ -245,7 +260,10 @@ def score_to_pdf(score: stream.Score, output_path: str | None = None) -> tuple[P
             if result.returncode != 0:
                 errors.append(f"musicxml2ly: {result.stderr[:500]}")
             elif ly_path.exists():
-                ly_path.write_text(_fix_chord_names(ly_path.read_text()))
+                ly = _fix_chord_names(ly_path.read_text())
+                if chord_track or lyrics_above:
+                    ly = _study_layout(ly, chord_track, set(lyrics_above))
+                ly_path.write_text(ly)
                 pdf_stem = str(output_path.with_suffix(""))
                 result = subprocess.run(
                     [lilypond_path, "--pdf", "-o", pdf_stem, str(ly_path)],

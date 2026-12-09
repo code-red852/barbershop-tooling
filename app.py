@@ -21,7 +21,7 @@ from src.score_processor import (
 from src.audio_generator import midi_to_audio
 from src.voices import split_voices
 from src.chord_analysis import analyze_harmony
-from src.annotate import annotate_score, LEGEND
+from src.annotate import annotate_score, study_engraving, LEGEND
 
 ALL_KEYS = [
     "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
@@ -256,7 +256,7 @@ def _harmony_ui(score, from_omr: bool):
             ),
         )
 
-    signature = (_score_signature(score), part, use_symbols)
+    signature = (_score_signature(score), part, use_symbols, from_omr)
     if st.button("🎯 Analyze harmony", use_container_width=True):
         with st.spinner("Analyzing chords..."):
             try:
@@ -264,7 +264,9 @@ def _harmony_ui(score, from_omr: bool):
                 analysis = analyze_harmony(
                     split, get_key_signature(score), use_score_symbols=use_symbols
                 )
-                annotated = annotate_score(split, analysis, part, score.metadata)
+                annotated = annotate_score(split, analysis, part, score.metadata,
+                                           clean_markings=from_omr)
+                engraving = study_engraving(split, analysis, part)
                 mxml_path = Path(tempfile.mktemp(suffix=".musicxml", prefix="chord_roles_"))
                 annotated.write("musicxml", fp=str(mxml_path))
             except Exception as e:
@@ -275,6 +277,7 @@ def _harmony_ui(score, from_omr: bool):
             "split": split,
             "analysis": analysis,
             "annotated": annotated,
+            "engraving": engraving,
             "mxml": mxml_path.read_bytes(),
             "pdf": None,
         }
@@ -321,8 +324,9 @@ def _show_harmony_results(state, part, score):
     with st.expander("What the labels mean"):
         st.markdown("\n".join(f"- {item}" for item in LEGEND.split(" · ")))
         st.markdown(
-            "Labels go on an extra lyric line under the part you picked; chord symbols "
-            "sit above the top staff. The study score always has one staff per part."
+            "The study score keeps the usual layout (Tenor/Lead on the top staff, "
+            "Bari/Bass below). Labels go on an extra lyric line: above the staff for "
+            "Tenor and Bari, below it for Lead and Bass. Chord names sit above the top staff."
         )
 
     stem = "all_parts" if part == "All" else part.lower()
@@ -340,7 +344,7 @@ def _show_harmony_results(state, part, score):
         if state["pdf"] is None and st.button("Render annotated PDF", use_container_width=True):
             with st.spinner("Rendering PDF (this may take a moment)..."):
                 try:
-                    pdf_path, error_detail = score_to_pdf(state["annotated"])
+                    pdf_path, error_detail = score_to_pdf(state["annotated"], **state["engraving"])
                 except Exception as e:
                     pdf_path, error_detail = None, str(e)
             if pdf_path:

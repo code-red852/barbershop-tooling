@@ -11,7 +11,7 @@ A web tool for barbershop quartets to generate per-part learning tracks from she
 - **Transposition** — Transpose to any key by name or by semitones
 - **Audio Export** — Download as MIDI, WAV, or MP3
 - **Score Export** — Export transposed scores as PDF (via LilyPond) or MusicXML
-- **Your Part in the Chord** — Names the chord at every change and labels each note of your part with its chord member (R, 3, 5, 7, 6, 9; `p`/`n`/`x` for passing/neighbor/other non-chord tones; `5→7` when a held note changes role). Downloads as an annotated 4-staff study score (MusicXML or PDF) and lists the spots it's unsure about
+- **Your Part in the Chord** — Names the chord at every change and labels each note of your part with its chord member (R, 3, 5, 7, 6, 9; `p`/`n`/`x` for passing/neighbor/other non-chord tones; `5→7` when a held note changes role). Downloads as an annotated study score (MusicXML or PDF) in the original 2-staff layout: Tenor/Lead on top, Bari/Bass below, chord names above the top staff, and labels above the staff for Tenor and Bari and below it for Lead and Bass. Notes are never split or retied to place a chord name. It lists the spots it's unsure about
 - **2-staff and 4-staff scores** — Standard barbershop layout (Tenor/Lead on one staff, Baritone/Bass on the other) is split into four parts for both learning tracks and chord analysis
 
 ## How the chord labeling works (and where it goes wrong)
@@ -26,7 +26,7 @@ Known limitations:
   - It flags chords in bars that don't add up with `?`.
   - It shows a warning when the staves look mixed up.
 
-  It can't reconstruct the music. Pages without music (performance notes, lyrics) are skipped automatically.
+  In the study score, every bar is engraved at its time-signature length: overfull bars are trimmed and short ones padded with rests, so the parts and chord names stay lined up. Dynamics, ornaments and articulations are dropped from PDF input, because OMR mostly invents them; fermatas, breath marks and ties are kept. It can't reconstruct the music: a garbled bar still looks garbled. Pages without music (performance notes, lyrics) are skipped automatically.
 - **Lyrics need Audiveris OCR languages.** Without Tesseract language data, Audiveris reads no lyrics and may turn lyric letters into stray dynamics ("p", "f").
 - **A misread key signature shifts every chord name.** The key used is shown at the top of the results.
 - The "bass sings the root" convention will sometimes disagree with what the arranger meant. Truly ambiguous chords are flagged with `?`.
