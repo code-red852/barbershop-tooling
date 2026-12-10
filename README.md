@@ -4,7 +4,7 @@ A web tool for barbershop quartets to generate per-part learning tracks from she
 
 ## Features
 
-- **PDF Score Import** — Upload PDF scores with automatic optical music recognition (via Audiveris)
+- **PDF Score Import** — Upload PDF scores with automatic optical music recognition (via Audiveris). Needs Audiveris installed on the machine running the app, so it isn't available on Streamlit Community Cloud; upload MusicXML there instead
 - **MusicXML Support** — Direct import of MusicXML/MXL files for maximum accuracy
 - **Per-Part Learning Tracks** — Generates individual tracks for Tenor, Lead, Baritone, and Bass with the featured part prominent and others softened
 - **Full Mix** — Combined track with all four parts
@@ -53,8 +53,15 @@ The PDF test is skipped if LilyPond isn't installed.
 
 1. Push this repo to GitHub
 2. Go to [share.streamlit.io](https://share.streamlit.io)
-3. Connect your repo and point to `app.py`
-4. The `packages.txt` file handles system dependencies automatically
+3. Connect your repo, choose the `main` branch and point to `app.py`
+4. Under **Advanced settings**, choose Python 3.11 or newer (3.13 is what the app is tested on). Streamlit only lets you pick the Python version when deploying; to change it later, delete and redeploy the app
+5. The `packages.txt` file installs the system dependencies (LilyPond, FluidSynth, ffmpeg, poppler)
+
+Notes:
+
+- **Pinned versions.** `requirements.txt` pins the library versions the app was tested with, so a rebuild doesn't pull an untested release. Update the pins deliberately, after running the tests.
+- **No PDF input on Community Cloud.** Audiveris (the OMR engine) needs Java 21+ and a source build, which Community Cloud can't install. PDF uploads show a notice there; MusicXML uploads work fully, including the annotated study score PDF.
+- **LilyPond version.** LilyPond comes from the platform's apt packages and can't be pinned. The PDF layout (labels above the staff, chord-name spacing) was tested with LilyPond 2.24.
 
 ## Architecture
 

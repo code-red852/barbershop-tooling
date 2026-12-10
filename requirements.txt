@@ -1,7 +1,10 @@
-streamlit>=1.28.0
-music21>=9.1.0
-pydub>=0.25.1
-Pillow>=10.0.0
-pdf2image>=1.16.3
-numpy>=1.24.0
-mido>=1.3.0
+# Pinned to the versions the app was tested with, so cloud rebuilds don't
+# pull untested releases. Needs Python 3.11+ (tested on 3.13).
+streamlit==1.67.0
+music21==10.5.2
+pydub==0.25.1
+Pillow==12.3.0
+pdf2image==1.17.1
+# 2.5.3 tested; a range because numpy 2.5 needs Python 3.12+.
+numpy>=2.0,<3
+mido==1.3.3

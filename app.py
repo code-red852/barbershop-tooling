@@ -92,7 +92,7 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
         images = pdf_to_images(str(input_path))
         if images:
             for img in images:
-                st.image(img, use_container_width=True)
+                st.image(img, width="stretch")
 
         if not check_audiveris_installed():
             st.warning(
@@ -278,7 +278,7 @@ def _harmony_ui(score, from_omr: bool):
         )
 
     signature = (_score_signature(score), part, use_symbols, from_omr)
-    if st.button("🎯 Analyze harmony", use_container_width=True):
+    if st.button("🎯 Analyze harmony", width="stretch"):
         with st.spinner("Analyzing chords..."):
             try:
                 split = split_voices(score)
@@ -338,7 +338,7 @@ def _show_harmony_results(state, part, score):
                 if part != "All":
                     row[f"{part} label"] = sl.roles.get(part, "–") + ("?" if part in sl.doubtful else "")
                 rows.append(row)
-            st.dataframe(rows, hide_index=True, use_container_width=True)
+            st.dataframe(rows, hide_index=True, width="stretch")
     else:
         st.success("No doubtful chords found.")
 
@@ -358,11 +358,11 @@ def _show_harmony_results(state, part, score):
             data=state["mxml"],
             file_name=f"{stem}_chord_roles.musicxml",
             mime="application/xml",
-            use_container_width=True,
+            width="stretch",
             key="dl_harmony_mxml",
         )
     with col2:
-        if state["pdf"] is None and st.button("Render annotated PDF", use_container_width=True):
+        if state["pdf"] is None and st.button("Render annotated PDF", width="stretch"):
             with st.spinner("Rendering PDF (this may take a moment)..."):
                 try:
                     pdf_path, error_detail = score_to_pdf(state["annotated"], **state["engraving"])
@@ -378,7 +378,7 @@ def _show_harmony_results(state, part, score):
                 data=state["pdf"],
                 file_name=f"{stem}_chord_roles.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
                 key="dl_harmony_pdf",
             )
 
@@ -394,7 +394,7 @@ def _generate_tracks_ui(score):
         help="MIDI is fastest. WAV/MP3 use synthesized audio.",
     )
 
-    if st.button("🎼 Generate Learning Tracks", type="primary", use_container_width=True):
+    if st.button("🎼 Generate Learning Tracks", type="primary", width="stretch"):
         with st.spinner("Generating learning tracks..."):
             try:
                 tracks = generate_learning_tracks(score)
@@ -435,7 +435,7 @@ def _generate_tracks_ui(score):
 
     col1, col2 = st.columns(2)
     with col1:
-        if st.button("Export as PDF", use_container_width=True):
+        if st.button("Export as PDF", width="stretch"):
             with st.spinner("Rendering PDF (this may take a moment)..."):
                 try:
                     result = score_to_pdf(score)
@@ -453,7 +453,7 @@ def _generate_tracks_ui(score):
             else:
                 st.error(f"PDF export failed: {error_detail}")
     with col2:
-        if st.button("Export as MusicXML", use_container_width=True):
+        if st.button("Export as MusicXML", width="stretch"):
             with st.spinner("Exporting MusicXML..."):
                 mxml_path = Path(tempfile.mktemp(suffix=".musicxml"))
                 score.write("musicxml", fp=str(mxml_path))
