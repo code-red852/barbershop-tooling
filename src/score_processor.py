@@ -11,7 +11,28 @@ from src.voices import BARBERSHOP_PARTS, split_voices
 
 
 def load_score(file_path: str) -> stream.Score:
-    return converter.parse(file_path)
+    score = converter.parse(file_path)
+    md = score.metadata
+    if md is not None and _is_junk_movement_name(md.movementName, file_path):
+        # Otherwise it prints as the PDF's subtitle and is written back into
+        # exported MusicXML, where it looks like a real movement title.
+        md.movementName = None
+    return score
+
+
+# A movement title that is a file name: music21 sets the file's own name when
+# it has no <movement-title>, and earlier exports saved such names into files.
+_FILE_NAME = re.compile(r".+\.(?:musicxml|mxl|xml)", re.IGNORECASE)
+
+
+def _is_junk_movement_name(name: str | None, file_path) -> bool:
+    from music21 import defaults
+
+    if not name:
+        return False
+    name = name.strip()
+    return (name == Path(file_path).name or name == defaults.title
+            or _FILE_NAME.fullmatch(name) is not None)
 
 
 def identify_parts(score: stream.Score) -> dict[str, stream.Part]:
@@ -219,6 +240,50 @@ def _study_layout(ly: str, chord_track: str | None, lyrics_above) -> str:
     return ly
 
 
+_MOVEMENT_TITLE = re.compile(r"[ \t]*<movement-title>([^<]*)</movement-title>\n?")
+_WORK_TITLE = re.compile(r"<work-title>([^<]*)</work-title>")
+
+
+def _without_placeholder_header(xml: str) -> str:
+    """MusicXML for engraving without the header text music21 makes up.
+
+    music21 always writes a <movement-title> (the movement name, else a copy
+    of the title, else "Music21 Fragment") and, for a score without any
+    composer, lyricist or arranger, the composer "Music21".  musicxml2ly
+    prints <movement-title> under the title (as the title if there is no
+    <work-title>) and the creator as the composer.  A real movement title or
+    composer is kept.
+    """
+    from music21 import defaults
+
+    head, part_list, rest = xml.partition("<part-list")
+    movement = _MOVEMENT_TITLE.search(head)
+    if movement:
+        text = movement.group(1).strip()
+        work = _WORK_TITLE.search(head)
+        if not text or text == defaults.title or (work and text == work.group(1).strip()):
+            head = head[:movement.start()] + head[movement.end():]
+    head = re.sub(r'[ \t]*<creator type="composer">%s</creator>\n?' % re.escape(defaults.author),
+                  "", head)
+    return head + part_list + rest
+
+
+_LYRICS_VOICE = re.compile(r'\\new Lyrics \\lyricsto "(\w+)"')
+
+
+def _without_lone_verse_number(ly: str) -> str:
+    """Drop the "1." musicxml2ly prints before the lyrics of a single verse.
+
+    musicxml2ly numbers the lyric lines of each voice "1.", "2.", ... whatever
+    the MusicXML says, so one verse still starts with "1.".  Only when a voice
+    has a second lyric line (a real second verse) are the numbers kept.
+    """
+    voices = _LYRICS_VOICE.findall(ly)
+    if len(voices) != len(set(voices)):
+        return ly
+    return _STANZA.sub("", ly)
+
+
 def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_path,
              chord_track, lyrics_above) -> str | None:
     """MusicXML -> LilyPond -> PDF; returns an error message, or None on success."""
@@ -228,6 +293,8 @@ def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_
     engraved = _without_chord_labels(score) if chord_track else score
     engraved.write("musicxml", fp=str(mxml_path))
     ly_path = mxml_path.with_suffix(".ly")
+    mxml_path.write_text(_without_placeholder_header(mxml_path.read_text(encoding="utf-8")),
+                         encoding="utf-8")
     result = subprocess.run([musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
                             capture_output=True, text=True, timeout=120)
     if result.returncode != 0 or not ly_path.exists():
@@ -235,6 +302,8 @@ def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_
     ly = _fix_chord_names(ly_path.read_text())
     if chord_track or lyrics_above:
         ly = _study_layout(ly, chord_track, set(lyrics_above))
+    else:
+        ly = _without_lone_verse_number(ly)
     ly_path.write_text(ly)
     result = subprocess.run([lilypond_path, "--pdf", "-o", str(output_path.with_suffix("")),
                              str(ly_path)], capture_output=True, text=True, timeout=120)
