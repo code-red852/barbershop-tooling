@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from music21 import converter, interval, midi, note, stream, key
+from music21 import converter, interval, layout, midi, note, stream, key
 
 from src.voices import BARBERSHOP_PARTS, split_voices
 
@@ -176,6 +176,52 @@ def _without_chord_labels(score: stream.Score) -> stream.Score:
     return out
 
 
+def _staves_as_parts(score: stream.Score) -> stream.Score:
+    """Engraving copy with each PartStaff as a plain Part.
+
+    music21 writes the PartStaffs of a StaffGroup (a 2-staff score) as one
+    MusicXML part with <staves>2</staves> and lets the second staff reuse the
+    first staff's voice numbers.  musicxml2ly puts each voice number on the
+    staff it first appears on, so every note lands on the first staff and the
+    second is left empty.  As plain Parts, the staves are separate MusicXML
+    parts; the StaffGroup still draws the brace or bracket.
+    """
+    if not any(isinstance(p, stream.PartStaff) for p in score.parts):
+        return score
+    out = copy.deepcopy(score)
+    split = set()
+    for old in list(out.parts):  # every part re-inserted in turn, so the order holds
+        offset = out.elementOffset(old)
+        out.remove(old)
+        new = old
+        if isinstance(old, stream.PartStaff):
+            new = stream.Part()
+            new.mergeAttributes(old)  # id, partName, partAbbreviation
+            new.elements = old
+            # On its own staff, voices go 1, 2 (MuseScore's lower staff has 5,
+            # 6): musicxml2ly gives stems by the order voices first appear.
+            for m in new.getElementsByClass(stream.Measure):
+                for number, voice in enumerate(m.voices, start=1):
+                    voice.id = str(number)
+            for group in old.getSpannerSites():
+                group.replaceSpannedElement(old, new)
+            split.add(id(new))
+        out.insert(offset, new)
+    # Every staff of a multi-staff part carries that part's name: print it
+    # once, on the top staff.  music21 also copies it onto the StaffGroup,
+    # marked hidden, which musicxml2ly ignores.
+    for group in out.getElementsByClass(layout.StaffGroup):
+        staves = group.getSpannedElements()
+        if (len(staves) > 1 and all(id(s) in split for s in staves)
+                and len({(s.partName, s.partAbbreviation) for s in staves}) == 1):
+            for s in staves[1:]:
+                # "", not None: an unset name falls back to the instrument's.
+                s.partName = s.partAbbreviation = ""
+        if group.style.hideObjectOnPrint:
+            group.name = group.abbreviation = None
+    return out
+
+
 _STANZA = re.compile(r'\\set stanza = "[^"]*" ')
 _UPPER_VOICE = re.compile(r'\\context Voice = "(\w+)" \{\s*\\voiceOne')
 # musicxml2ly restarts the stanza count per voice; the lyric line number
@@ -225,7 +271,7 @@ def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_
     import subprocess
 
     mxml_path = tmpdir / "score.musicxml"
-    engraved = _without_chord_labels(score) if chord_track else score
+    engraved = _staves_as_parts(_without_chord_labels(score) if chord_track else score)
     engraved.write("musicxml", fp=str(mxml_path))
     ly_path = mxml_path.with_suffix(".ly")
     result = subprocess.run([musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],

@@ -47,7 +47,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest
 ```
 
-The PDF test is skipped if LilyPond isn't installed.
+The PDF tests are skipped if LilyPond isn't installed.
 
 ## Deploy to Streamlit Cloud (Free)
 
