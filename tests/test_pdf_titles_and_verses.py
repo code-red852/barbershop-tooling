@@ -19,7 +19,7 @@ from music21 import converter, key
 from src.annotate import annotate_score, study_engraving
 from src.chord_analysis import analyze_harmony
 from src.score_processor import (_without_lone_verse_number, _without_placeholder_header,
-                                 load_score, score_to_pdf)
+                                 load_score, score_title, score_to_pdf)
 from src.voices import split_voices
 from tests.helpers import DEMO_LYRICS, build_score, demo_progression
 
@@ -252,3 +252,54 @@ def test_load_score_drops_junk_saved_as_movement_title(tmp_path, saved):
 def test_load_score_keeps_a_real_movement_title(tmp_path):
     path = _musescore_style(tmp_path / "chord_first.musicxml", movement="Tag Ending")
     assert load_score(str(path)).metadata.movementName == "Tag Ending"
+
+
+# --------------------------------------------------------------------------
+# The title the app gives an uploaded score (``score_title``)
+# --------------------------------------------------------------------------
+
+def _uploaded(path: Path):
+    """Load a file the way ``app._parse_score`` does."""
+    score = load_score(str(path))
+    score.metadata.title = score_title(score, path)
+    return score
+
+
+@pytest.mark.parametrize("title, movement, expected", [
+    ("Chord First", "Tag Ending", "Chord First"),  # its own title wins
+    (None, "Tag Ending", "Tag Ending"),            # the movement title is the only title
+    (None, None, "chord first"),                   # no title at all: the file name
+    (None, "chord_first", "chord first"),          # a movement named after the file
+    (None, "chord first", "chord first"),
+])
+def test_score_title(tmp_path, title, movement, expected):
+    path = _musescore_style(tmp_path / "chord_first.musicxml", title, movement)
+    assert score_title(load_score(str(path)), path) == expected
+
+
+def test_score_title_replaces_a_music21_placeholder_title(tmp_path):
+    path = _musescore_style(tmp_path / "chord_first.musicxml", "Music21 Fragment", "Tag Ending")
+    assert score_title(load_score(str(path)), path) == "Tag Ending"
+
+
+@needs_lilypond
+def test_movement_title_only_upload_prints_it_as_the_title(tmp_path, monkeypatch):
+    """The app used to set the file name as the title, so the PDF printed
+    "chord first" with the real title under it as the subtitle."""
+    path = _musescore_style(tmp_path / "chord_first.musicxml", None, "Tag Ending")
+    header = _header(_lilypond_source(_uploaded(path), tmp_path, monkeypatch))
+    assert header.get("title") == "Tag Ending"
+    assert "subtitle" not in header
+
+
+@needs_lilypond
+def test_movement_title_only_upload_titles_the_study_score(tmp_path, monkeypatch):
+    path = _musescore_style(tmp_path / "chord_first.musicxml", None, "Tag Ending")
+    score = _uploaded(path)
+    split = split_voices(score)
+    analysis = analyze_harmony(split, key.Key("C"))
+    ly = _lilypond_source(annotate_score(split, analysis, "Tenor", score.metadata), tmp_path,
+                          monkeypatch, **study_engraving(split, analysis, "Tenor"))
+    header = _header(ly)
+    assert header.get("title") == "Tag Ending"
+    assert header["subtitle"].startswith("Chord roles, Tenor:")

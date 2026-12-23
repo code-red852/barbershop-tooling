@@ -20,6 +20,27 @@ def load_score(file_path: str) -> stream.Score:
     return score
 
 
+def score_title(score: stream.Score, file_path) -> str:
+    """The title to give an uploaded score: its own, else its movement title,
+    else the file name.
+
+    MuseScore keeps a title carried over from an import as the movement title
+    alone. A movement title that is just the file's name (OMR output may name
+    the movement after the file) gets the file name's spaced-out form.
+    """
+    from music21 import defaults
+
+    md = score.metadata
+    title = md.title if md is not None else None
+    if title and not title.startswith(defaults.author):  # "Music21", "Music21 Fragment"
+        return title
+    stem = Path(file_path).stem
+    movement = (md.movementName or "").strip() if md is not None else ""
+    if movement and movement not in (stem, stem.replace("_", " ")):
+        return movement
+    return stem.replace("_", " ")
+
+
 # A movement title that is a file name: music21 sets the file's own name when
 # it has no <movement-title>, and earlier exports saved such names into files.
 _FILE_NAME = re.compile(r".+\.(?:musicxml|mxl|xml)", re.IGNORECASE)
