@@ -37,6 +37,12 @@ class _Marks:
 
 def play_order(parts: list[stream.Part]) -> tuple[list[int], list[str]]:
     """Bar indices in the order they are sung, and notes about unusable marks."""
+    marks = _all_marks(parts)
+    problems = _drop_dead_jumps(marks) + _drop_doubled_repeats(marks)
+    return _walk(marks), problems
+
+
+def _all_marks(parts: list[stream.Part]) -> list[_Marks]:
     per_part = [list(p.getElementsByClass(stream.Measure)) for p in parts]
     count = max((len(ms) for ms in per_part), default=0)
     marks = [_Marks() for _ in range(count)]
@@ -44,8 +50,45 @@ def play_order(parts: list[stream.Part]) -> tuple[list[int], list[str]]:
     for part, measures in zip(parts, per_part):
         _read_part(part, measures, marks, coda_signs)
     _assign_coda_signs(marks, coda_signs)
-    problems = _drop_dead_jumps(marks)
-    return _walk(marks), problems
+    return marks
+
+
+def drop_stray_endings(score: stream.Score) -> list[str]:
+    """Remove 1st/2nd ending brackets that belong to no repeat.
+
+    OMR takes the long lines after a held syllable ("Ooo____") for ending
+    brackets, and a bar under a stray "2" would then never be sung.  Real
+    brackets have a repeat or a jump at the end of one of them.
+    """
+    parts = list(score.parts)
+    marks = _all_marks(parts)
+    stray: set[int] = set()
+    i = 0
+    while i < len(marks):
+        j = i
+        while j < len(marks) and marks[j].endings:
+            j += 1
+        if j > i and not any(m.repeat_end or m.jump for m in marks[i:j]):
+            stray.update(range(i, j))
+        i = max(j, i + 1)
+    if not stray:
+        return []
+    numbers = []
+    for part in parts:
+        measures = list(part.getElementsByClass(stream.Measure))
+        index = {id(m): i for i, m in enumerate(measures)}
+        for br in list(part.recurse().getElementsByClass(spanner.RepeatBracket)):
+            covered = [index[id(m)] for m in br.getSpannedElements() if id(m) in index]
+            if stray.issuperset(covered):
+                numbers += [measures[i].number for i in covered]
+                br.activeSite.remove(br)
+    bars = ", ".join(str(n) for n in sorted(set(numbers)))
+    return [f"Ignored 1st/2nd ending brackets with no repeat to go with them (bars {bars})."]
+
+
+def has_jump(score: stream.Score) -> bool:
+    """Whether the score has a D.S. or D.C."""
+    return any(m.jump for m in _all_marks(list(score.parts)))
 
 
 def _read_part(part, measures, marks: list[_Marks], coda_signs: dict[int, str]) -> None:
@@ -122,6 +165,26 @@ def _drop_dead_jumps(marks: list[_Marks]) -> list[str]:
             problems.append(f"The score has a {name} jump but no {missing} to go with it, "
                             "so the tracks don't make that jump.")
             m.jump = ""
+    return problems
+
+
+def _drop_doubled_repeats(marks: list[_Marks]) -> list[str]:
+    """Treat a repeat sign and an "al Coda" back to the same bar as one instruction.
+
+    Arrangers write both to say "back to verse 2, then the coda".  Obeying
+    them one after the other would sing verse 2 twice.
+    """
+    problems = []
+    for i, m in enumerate(marks):
+        if not (m.repeat_end and m.jump and m.jump_until == "coda") or m.endings:
+            continue
+        section = max((k for k in range(i + 1) if marks[k].repeat_start), default=0)
+        target = 0 if m.jump == "capo" else max(k for k in range(i + 1) if marks[k].segno)
+        if section == target:
+            m.repeat_end = 0
+            name = "D.C." if m.jump == "capo" else "D.S."
+            problems.append(f"A repeat sign and a {name} al Coda both lead back to the same bar; "
+                            "the tracks go back once, then to the coda.")
     return problems
 
 

@@ -4,7 +4,7 @@ A web tool for barbershop quartets to generate per-part learning tracks from she
 
 ## Features
 
-- **PDF Score Import** — Upload PDF scores with automatic optical music recognition (via Audiveris). Needs Audiveris installed on the machine running the app, so it isn't available on Streamlit Community Cloud; upload MusicXML there instead
+- **PDF Score Import** — Upload PDF scores with automatic optical music recognition (via Audiveris). If the machine has no Audiveris, the app downloads it on first use (64-bit Debian/Ubuntu only, which includes Streamlit Community Cloud). Reading a score took 20 seconds to 2.5 minutes in tests
 - **MusicXML Support** — Direct import of MusicXML/MXL files for maximum accuracy
 - **Per-Part Learning Tracks** — Generates individual tracks for Tenor, Lead, Baritone, and Bass with the featured part prominent and others softened
 - **Full Mix** — Combined track with all four parts (solo and piano staves are left out)
@@ -29,6 +29,8 @@ Known limitations:
 
   In the study score, every bar is engraved at its time-signature length: overfull bars are trimmed and short ones padded with rests, so the parts and chord names stay lined up. Dynamics, ornaments and articulations are dropped from PDF input, because OMR mostly invents them; fermatas, breath marks and ties are kept. One structural misread is repaired: Audiveris sometimes reads the two staves of the first system (where the part names sit next to the bracket) as two separate one-staff systems, which puts the melody on the bass staff and shifts every bar number after it; the tool detects this and merges the staves back. It can't reconstruct the music: a garbled bar still looks garbled. Pages without music (performance notes, lyrics) are skipped automatically.
 - **Lyrics need Audiveris OCR languages.** Without Tesseract language data, Audiveris reads no lyrics and may turn lyric letters into stray dynamics ("p", "f").
+- **OMR loses D.S., D.C. and coda signs.** If the PDF's text has one that the result lacks, the app says so; the tracks then don't make the jump until the sign is added to the MusicXML.
+- **More than two notes on a staff.** Each part takes the highest or lowest note, and the bars are listed.
 - **A misread key signature shifts every chord name.** The key used is shown at the top of the results.
 - The "bass sings the root" convention will sometimes disagree with what the arranger meant. Truly ambiguous chords are flagged with `?`.
 - Swipes, echoes, and two parts moving in parallel passing tones are only partly handled.
@@ -61,7 +63,7 @@ The PDF tests are skipped if LilyPond isn't installed.
 Notes:
 
 - **Pinned versions.** `requirements.txt` pins the library versions the app was tested with, so a rebuild doesn't pull an untested release. Update the pins deliberately, after running the tests.
-- **No PDF input on Community Cloud.** Audiveris (the OMR engine) needs Java 21+ and a source build, which Community Cloud can't install. PDF uploads show a notice there; MusicXML uploads work fully, including the annotated study score PDF.
+- **PDF input on Community Cloud.** Audiveris (the OMR engine) isn't an apt package, so on the first PDF the app downloads the project's own release from GitHub (65 MB, pinned version, checksum verified, Java included), unpacks it into the cache folder and runs it. `packages.txt` holds the libraries it needs. A restart of the app downloads it again. Tested in a Debian 13 container limited to Community Cloud's 2.7 GB of memory, not on Community Cloud itself.
 - **LilyPond version.** LilyPond comes from the platform's apt packages and can't be pinned. The PDF layout (labels above the staff, chord-name spacing) was tested with LilyPond 2.24.
 
 ## Architecture
@@ -70,6 +72,8 @@ Notes:
 app.py                  # Streamlit UI
 src/
   pdf_parser.py         # PDF → MusicXML (Audiveris OMR)
+  omr_install.py        # Downloads Audiveris when the machine has none
+  omr_repair.py         # Undoes structural OMR misreads
   score_processor.py    # Score parsing, transposition, MIDI generation (music21)
   voices.py             # Split 2-/4-staff scores into Tenor/Lead/Baritone/Bass
   playback.py           # Order the bars are sung in (repeats, endings, D.S./D.C.)

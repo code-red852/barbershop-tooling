@@ -7,8 +7,10 @@ import streamlit as st
 
 from music21 import metadata
 
-from src.omr_repair import merge_split_systems
+from src.omr_install import can_install, install_audiveris
+from src.omr_repair import is_from_omr, repair_omr
 from src.pdf_parser import run_omr, pdf_to_images, check_audiveris_installed
+from src.playback import has_jump
 from src.score_processor import (
     load_score,
     get_key_signature,
@@ -17,6 +19,7 @@ from src.score_processor import (
     semitones_to_key,
     playback_warnings,
     generate_learning_tracks,
+    score_to_musicxml,
     score_to_pdf,
 )
 from src.audio_generator import midi_to_audio
@@ -54,7 +57,7 @@ def main():
         st.info(
             "👈 Upload a barbershop score (PDF or MusicXML) to get started.\n\n"
             "**Supported formats:**\n"
-            "- **PDF** — requires Audiveris for optical music recognition\n"
+            "- **PDF** — read by optical music recognition (Audiveris), which takes about a minute\n"
             "- **MusicXML / MXL** — direct import (most reliable)\n\n"
             "**What you'll get:**\n"
             "- Individual learning tracks for Tenor, Lead, Baritone, and Bass\n"
@@ -71,7 +74,7 @@ def main():
         if score is None:
             return
 
-        from_omr = input_path.suffix.lower() == ".pdf" and check_audiveris_installed()
+        from_omr = is_from_omr(score)
 
         _display_score_info(score)
         score = _handle_transposition(score)
@@ -90,7 +93,7 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
             for img in images:
                 st.image(img, width="stretch")
 
-        if not check_audiveris_installed():
+        if not _audiveris_ready():
             st.warning(
                 "⚠️ Audiveris (OMR engine) is not installed in this environment. "
                 "PDF-to-notation conversion requires Audiveris.\n\n"
@@ -113,16 +116,19 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
 
         with st.spinner("Running optical music recognition..."):
             try:
-                mxl, skipped = _cached_omr(input_path.read_bytes(), input_path.stem)
+                mxl, skipped, printed_jump = _cached_omr(input_path.read_bytes(), input_path.stem)
                 if skipped:
                     pages = ", ".join(str(p) for p in skipped)
                     st.info(f"Skipped page(s) {pages}: no music found there (e.g. notes or lyrics pages).")
                 mxl_path = Path(tmpdir) / f"{input_path.stem}.mxl"
                 mxl_path.write_bytes(mxl)
                 score = _parse_score(mxl_path)
-                if score is not None:
-                    for message in merge_split_systems(score):
-                        st.info(message)
+                if score is not None and printed_jump and not has_jump(score):
+                    st.warning(
+                        f"The PDF says \"{printed_jump}\", but OMR lost that sign, so the tracks don't "
+                        "make the jump. Add it to the MusicXML in a notation editor and upload that "
+                        "to get the right order."
+                    )
                 return score
             except Exception as e:
                 st.error(f"OMR failed: {e}")
@@ -131,9 +137,24 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
         return _parse_score(input_path)
 
 
+def _audiveris_ready() -> bool:
+    """Whether PDFs can be read here, setting Audiveris up on first use if possible."""
+    if check_audiveris_installed():
+        return True
+    if not can_install():
+        return False
+    with st.spinner("Setting up the PDF reader (Audiveris, about 65 MB). This happens once..."):
+        try:
+            install_audiveris()
+            return True
+        except Exception as e:
+            st.error(f"The PDF reader could not be set up: {e}")
+            return False
+
+
 @st.cache_data(show_spinner=False, max_entries=8)
-def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int]]:
-    """OMR result (MXL bytes, skipped pages) for a PDF, computed once per file.
+def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int], str]:
+    """OMR result (MXL bytes, skipped pages, printed D.S./D.C.) for a PDF, computed once per file.
 
     Streamlit re-runs the script on every click; without this, each click
     re-ran Audiveris, which takes minutes. Failures raise and aren't cached.
@@ -142,7 +163,7 @@ def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int]]:
         pdf_path = Path(tmpdir) / f"{stem}.pdf"
         pdf_path.write_bytes(pdf_bytes)
         omr = run_omr(str(pdf_path), tmpdir)
-        return omr.path.read_bytes(), list(omr.skipped_pages)
+        return omr.path.read_bytes(), list(omr.skipped_pages), omr.printed_jump
 
 
 def _parse_score(path: Path):
@@ -156,6 +177,9 @@ def _parse_score(path: Path):
             if not score.metadata.title or score.metadata.title.startswith("Music21"):
                 score.metadata.title = Path(path).stem.replace("_", " ")
             st.success("Score loaded successfully!")
+            if is_from_omr(score):
+                for message in repair_omr(score):
+                    st.info(message)
             return score
         except Exception as e:
             st.error(f"Failed to parse score: {e}")
@@ -498,8 +522,10 @@ def _export_ui(score, signature):
             with st.spinner("Exporting MusicXML..."), \
                     tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
                 mxml_path = Path(tmpdir) / "score.musicxml"
-                score.write("musicxml", fp=str(mxml_path))
-                exports["mxml"] = mxml_path.read_bytes()
+                try:
+                    exports["mxml"] = score_to_musicxml(score, str(mxml_path)).read_bytes()
+                except Exception as e:
+                    st.error(f"MusicXML export failed: {e}")
         if "mxml" in exports:
             st.download_button(
                 "Download MusicXML",

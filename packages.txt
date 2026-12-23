@@ -3,3 +3,11 @@ fluidsynth
 fluid-soundfont-gm
 ffmpeg
 lilypond
+fontconfig
+fonts-dejavu-core
+libx11-6
+libxext6
+libxi6
+libxrender1
+libxtst6
+tesseract-ocr-eng

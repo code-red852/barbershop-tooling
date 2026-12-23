@@ -141,6 +141,8 @@ def test_clef_switch_warns_about_mixed_up_staves():
 def _fake_audiveris(calls, outdir_files):
     """subprocess.run stand-in: fails while text pages are included."""
     def run(cmd, **kwargs):
+        if cmd[0] == "pdftotext":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         calls.append(cmd)
         out = cmd[cmd.index("-output") + 1]
         if "-sheets" not in cmd:

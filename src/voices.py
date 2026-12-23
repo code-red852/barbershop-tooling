@@ -228,7 +228,47 @@ def _measure_lines(measure: stream.Measure) -> list[tuple[str, list[tuple[float,
         ]
         if events:
             lines.append((str(v.id), events))
+    return _rejoined(lines)
+
+
+def _rejoined(lines: list) -> list:
+    """Undo a part being scattered over several voices.
+
+    OMR opens a new voice when it loses a line halfway through a bar, and
+    leaves voices behind that hold nothing but a rest.  Taken as parts of
+    their own, those push out the real ones: the Lead comes out silent.  So
+    with more than two voices, the ones with only rests go, and voices that
+    are never heard together are pieces of one line.
+    """
+    if len(lines) <= 2:
+        return lines
+    sounding = [line for line in lines if _sounding(line[1])]
+    if len(sounding) < 2:
+        return sounding + [line for line in lines if not _sounding(line[1])][:2 - len(sounding)]
+    lines = sounding
+    while len(lines) > 2:
+        pairs = [(_distance(a, b), i, j) for i, a in enumerate(lines)
+                 for j, b in enumerate(lines) if i < j and _can_be_one_line(a, b)]
+        if not pairs:
+            break
+        _, i, j = min(pairs)
+        # The gaps between the pieces are filled with rests later on.
+        notes = [(o, e) for o, e in lines[i][1] + lines[j][1] if not e.isRest]
+        lines[i] = (lines[i][0], sorted(notes, key=lambda x: x[0]))
+        del lines[j]
     return lines
+
+
+def _can_be_one_line(a: tuple[str, list], b: tuple[str, list]) -> bool:
+    if _stem_vote(a) * _stem_vote(b) < 0:
+        return False
+    return not any(o1 < o2 + float(e2.quarterLength) - _EPS and o2 < o1 + float(e1.quarterLength) - _EPS
+                   for o1, e1 in a[1] if not e1.isRest for o2, e2 in b[1] if not e2.isRest)
+
+
+def _distance(a: tuple[str, list], b: tuple[str, list]) -> float:
+    pa, pb = _sounding(a[1]), _sounding(b[1])
+    return abs(sum(pa) / len(pa) - sum(pb) / len(pb))
 
 
 def _sounding(events: list[tuple[float, note.GeneralNote]]) -> list[float]:
@@ -432,6 +472,9 @@ def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
             lines = order.arrange(lines)
             if len(lines) > 2:
                 extra_voices.append(m.number)
+            elif any(isinstance(e, chord.Chord) and len({p.ps for p in e.pitches}) > 1
+                     for _, events in lines for _, e in events):
+                crowded.append(m.number)
             up_events = [(o, _pick(e, "top")) for o, e in lines[0][1]]
             low_events = [(o, _pick(e, "bottom")) for o, e in lines[-1][1]]
         elif len(lines) == 1:
@@ -476,6 +519,8 @@ def _extract_single_line(staff: stream.Part, name: str, which: str,
     for index, m in enumerate(measures):
         new_m = _new_measure_like(m)
         lines, length = _checked_lines(measures, index, rhythm)
+        # A voice with only rests isn't a second part here.
+        lines = [line for line in lines if _sounding(line[1])] or lines[:1]
         if len(lines) > 1:
             divisi.append(m.number)
             lines.sort(key=_voice_sort_key)

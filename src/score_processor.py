@@ -8,8 +8,9 @@ import zipfile
 from xml.etree import ElementTree
 
 import mido
-from music21 import converter, harmony, interval, key, layout, midi, pitch, stream
+from music21 import converter, harmony, interval, key, layout, midi, note, pitch, stream
 
+from src.omr_repair import is_from_omr
 from src.playback import play_order, unfold
 from src.voices import BARBERSHOP_PARTS, bar_length, split_voices
 
@@ -506,19 +507,113 @@ def _without_lone_verse_number(ly: str) -> str:
     return _STANZA.sub("", ly)
 
 
+def score_to_musicxml(score: stream.Score, output_path: str) -> Path:
+    """Write the score as MusicXML, overlong bars included."""
+    return Path(_within_bars(score).write("musicxml", fp=str(output_path)))
+
+
+def _within_bars(score: stream.Score) -> stream.Score:
+    """The score with notes and rests cut off at the end of their bar.
+
+    OMR often gives a bar too many beats.  music21 ties what runs over into
+    the next bar, on top of the notes there, and stops with an error if the
+    next bar has no voice of the same number.  Notes that begin after the
+    bar's end are written as they are, so a bar can still show too many beats.
+    """
+    def running_over(sc):
+        for m in sc.recurse().getElementsByClass(stream.Measure):
+            end = m.barDuration.quarterLength
+            for line in (m, *m.voices):
+                for e in line.notesAndRests:
+                    late = e.offset >= end
+                    if e.offset + e.quarterLength > end and (e.isRest or not late):
+                        yield line, e, end - e.offset
+    if next(running_over(score), None) is None:
+        return score
+    score = copy.deepcopy(score)
+    for line, e, room in list(running_over(score)):
+        if room > 0:
+            e.quarterLength = room
+        else:
+            line.remove(e)
+    return score
+
+
+def _with_full_bars(score: stream.Score) -> stream.Score:
+    """Engraving copy where every voice lasts exactly as long as its bar.
+
+    LilyPond counts beats to place the barlines.  After one misread bar they
+    are off for the rest of the song, and it can't break lines there.  The
+    first bar is left alone, as it can be a pickup, and so are bars split in
+    two (see ``_joining_split_bars``).
+    """
+    out = copy.deepcopy(score)
+    for part in out.parts:
+        measures = list(part.getElementsByClass(stream.Measure))
+        second_half = [m.showNumber == stream.enums.ShowNumber.NEVER for m in measures] + [False]
+        for i, m in enumerate(measures):
+            if i == 0 or second_half[i] or second_half[i + 1]:
+                continue
+            length = m.barDuration.quarterLength
+            for line in (list(m.voices) or [m]):
+                events = [e for e in line.notesAndRests if not isinstance(e, harmony.ChordSymbol)]
+                for e in events:
+                    if e.offset >= length:
+                        line.remove(e)
+                    elif e.offset + e.quarterLength > length:
+                        e.quarterLength = length - e.offset
+                end = max((e.offset + e.quarterLength for e in events if e.offset < length), default=0)
+                if end < length:
+                    line.insert(end, note.Rest(quarterLength=length - end))
+                line.coreElementsChanged()  # or it still reports its old length
+    return out
+
+
+def _without_open_tuplets(xml: str) -> str:
+    """MusicXML without tuplet brackets that start or stop only.
+
+    A misread triplet can lack its first or last note, and musicxml2ly
+    crashes on a bracket without an end.  The notes keep their lengths.
+    """
+    root = ElementTree.fromstring(xml)
+    lonely = []
+    for m in root.iter("measure"):
+        started: dict[tuple, tuple] = {}
+        for n in m.iter("note"):
+            for notations in n.findall("notations"):
+                for t in notations.findall("tuplet"):
+                    where = (n.findtext("voice"), n.findtext("staff"), t.get("number"))
+                    before = started.pop(where, None)
+                    if t.get("type") == "start":
+                        started[where] = (notations, t)
+                        if before:
+                            lonely.append(before)
+                    elif not before:
+                        lonely.append((notations, t))
+        lonely += started.values()
+    if not lonely:
+        return xml
+    for notations, t in lonely:
+        notations.remove(t)
+    return ElementTree.tostring(root, encoding="unicode", xml_declaration=True)
+
+
 def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_path,
              chord_track, lyrics_above) -> str | None:
     """MusicXML -> LilyPond -> PDF; returns an error message, or None on success."""
     import subprocess
 
     mxml_path = tmpdir / "score.musicxml"
-    engraved = _staves_as_parts(_joining_split_bars(_without_chord_labels(score) if chord_track else score))
-    engraved.write("musicxml", fp=str(mxml_path))
+    engraved = _joining_split_bars(_without_chord_labels(score) if chord_track else score)
+    if is_from_omr(score):
+        engraved = _with_full_bars(engraved)
+    engraved = _staves_as_parts(engraved)
+    score_to_musicxml(engraved, str(mxml_path))
     ly_path = mxml_path.with_suffix(".ly")
     xml = _without_placeholder_header(mxml_path.read_text(encoding="utf-8"))
     # music21 writes a style on every barline it read; "regular" would be
     # printed over the repeat dots of a 1st ending.
-    mxml_path.write_text(_REGULAR_BARLINE.sub("", xml), encoding="utf-8")
+    mxml_path.write_text(_without_open_tuplets(_REGULAR_BARLINE.sub("", xml)), encoding="utf-8")
     result = subprocess.run([musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
                             capture_output=True, text=True, timeout=120)
     if result.returncode != 0 or not ly_path.exists():
