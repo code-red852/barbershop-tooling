@@ -7,30 +7,29 @@ import streamlit as st
 
 from music21 import metadata
 
-from src.omr_repair import merge_split_systems
+from src.omr_install import can_install, install_audiveris
+from src.omr_repair import is_from_omr, repair_omr
 from src.pdf_parser import run_omr, pdf_to_images, check_audiveris_installed
+from src.playback import has_jump
 from src.score_processor import (
     load_score,
     get_key_signature,
     transpose_score,
     transpose_to_key,
-    score_to_midi,
+    semitones_to_key,
+    playback_warnings,
     generate_learning_tracks,
+    score_to_musicxml,
     score_to_pdf,
-    BARBERSHOP_PARTS,
 )
 from src.audio_generator import midi_to_audio
 from src.voices import split_voices
 from src.chord_analysis import analyze_harmony
 from src.annotate import annotate_score, study_engraving, LEGEND
 
-ALL_KEYS = [
-    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
-    "c", "c#", "d", "eb", "e", "f", "f#", "g", "ab", "a", "bb", "b",
-]
-
-MAJOR_KEYS = ALL_KEYS[:12]
-MINOR_KEYS = ALL_KEYS[12:]
+# One name per key, in semitones from C, each with a signature people write.
+MAJOR_KEYS = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+MINOR_KEYS = ["c", "c#", "d", "eb", "e", "f", "f#", "g", "g#", "a", "bb", "b"]
 
 
 def main():
@@ -58,7 +57,7 @@ def main():
         st.info(
             "👈 Upload a barbershop score (PDF or MusicXML) to get started.\n\n"
             "**Supported formats:**\n"
-            "- **PDF** — requires Audiveris for optical music recognition\n"
+            "- **PDF** — read by optical music recognition (Audiveris), which takes about a minute\n"
             "- **MusicXML / MXL** — direct import (most reliable)\n\n"
             "**What you'll get:**\n"
             "- Individual learning tracks for Tenor, Lead, Baritone, and Bass\n"
@@ -75,7 +74,7 @@ def main():
         if score is None:
             return
 
-        from_omr = input_path.suffix.lower() == ".pdf" and check_audiveris_installed()
+        from_omr = is_from_omr(score)
 
         _display_score_info(score)
         score = _handle_transposition(score)
@@ -94,7 +93,7 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
             for img in images:
                 st.image(img, width="stretch")
 
-        if not check_audiveris_installed():
+        if not _audiveris_ready():
             st.warning(
                 "⚠️ Audiveris (OMR engine) is not installed in this environment. "
                 "PDF-to-notation conversion requires Audiveris.\n\n"
@@ -117,16 +116,19 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
 
         with st.spinner("Running optical music recognition..."):
             try:
-                mxl, skipped = _cached_omr(input_path.read_bytes(), input_path.stem)
+                mxl, skipped, printed_jump = _cached_omr(input_path.read_bytes(), input_path.stem)
                 if skipped:
                     pages = ", ".join(str(p) for p in skipped)
                     st.info(f"Skipped page(s) {pages}: no music found there (e.g. notes or lyrics pages).")
                 mxl_path = Path(tmpdir) / f"{input_path.stem}.mxl"
                 mxl_path.write_bytes(mxl)
                 score = _parse_score(mxl_path)
-                if score is not None:
-                    for message in merge_split_systems(score):
-                        st.info(message)
+                if score is not None and printed_jump and not has_jump(score):
+                    st.warning(
+                        f"The PDF says \"{printed_jump}\", but OMR lost that sign, so the tracks don't "
+                        "make the jump. Add it to the MusicXML in a notation editor and upload that "
+                        "to get the right order."
+                    )
                 return score
             except Exception as e:
                 st.error(f"OMR failed: {e}")
@@ -135,9 +137,24 @@ def _load_uploaded_score(input_path: Path, tmpdir: str):
         return _parse_score(input_path)
 
 
+def _audiveris_ready() -> bool:
+    """Whether PDFs can be read here, setting Audiveris up on first use if possible."""
+    if check_audiveris_installed():
+        return True
+    if not can_install():
+        return False
+    with st.spinner("Setting up the PDF reader (Audiveris, about 65 MB). This happens once..."):
+        try:
+            install_audiveris()
+            return True
+        except Exception as e:
+            st.error(f"The PDF reader could not be set up: {e}")
+            return False
+
+
 @st.cache_data(show_spinner=False, max_entries=8)
-def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int]]:
-    """OMR result (MXL bytes, skipped pages) for a PDF, computed once per file.
+def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int], str]:
+    """OMR result (MXL bytes, skipped pages, printed D.S./D.C.) for a PDF, computed once per file.
 
     Streamlit re-runs the script on every click; without this, each click
     re-ran Audiveris, which takes minutes. Failures raise and aren't cached.
@@ -146,7 +163,7 @@ def _cached_omr(pdf_bytes: bytes, stem: str) -> tuple[bytes, list[int]]:
         pdf_path = Path(tmpdir) / f"{stem}.pdf"
         pdf_path.write_bytes(pdf_bytes)
         omr = run_omr(str(pdf_path), tmpdir)
-        return omr.path.read_bytes(), list(omr.skipped_pages)
+        return omr.path.read_bytes(), list(omr.skipped_pages), omr.printed_jump
 
 
 def _parse_score(path: Path):
@@ -160,6 +177,9 @@ def _parse_score(path: Path):
             if not score.metadata.title or score.metadata.title.startswith("Music21"):
                 score.metadata.title = Path(path).stem.replace("_", " ")
             st.success("Score loaded successfully!")
+            if is_from_omr(score):
+                for message in repair_omr(score):
+                    st.info(message)
             return score
         except Exception as e:
             st.error(f"Failed to parse score: {e}")
@@ -176,7 +196,7 @@ def _display_score_info(score):
 
     col1, col2 = st.columns(2)
     with col1:
-        st.metric("Key", str(current_key))
+        st.metric("Key", _key_name(current_key))
         st.metric("Parts Detected", len(parts))
     with col2:
         measures = len(score.parts[0].getElementsByClass("Measure")) if score.parts else 0
@@ -186,12 +206,22 @@ def _display_score_info(score):
     for name, part in parts.items():
         note_count = len(part.flatten().notes)
         st.markdown(f"- **{name}**: {note_count} notes")
-    for alert in split.alerts:
+    for alert in split.alerts + playback_warnings(score):
         st.warning(alert)
     if split.warnings:
         with st.expander(f"⚠️ {len(split.warnings)} note(s) about how the parts were separated"):
             for w in split.warnings:
                 st.markdown(f"- {w}")
+
+
+def _key_name(k) -> str:
+    """"Eb major", not music21's "E- major"."""
+    return f"{k.tonic.name.replace('-', 'b')} {k.mode}"
+
+
+def _steps(semitones: int) -> str:
+    size = abs(semitones)
+    return f"{size} semitone{'s' if size != 1 else ''} {'up' if semitones > 0 else 'down'}"
 
 
 def _handle_transposition(score):
@@ -212,25 +242,27 @@ def _handle_transposition(score):
             current_key = get_key_signature(score)
             is_minor = current_key.mode == "minor"
             keys = MINOR_KEYS if is_minor else MAJOR_KEYS
-            labels = [f"{k} {'minor' if k.islower() else 'major'}" for k in keys]
-            current_idx = 0
-            for i, k in enumerate(keys):
-                if k.lower() == str(current_key.tonic).lower():
-                    current_idx = i
-                    break
+            # By pitch, not by name: music21 writes Eb as "E-".
+            current_idx = current_key.tonic.pitchClass
 
-            target = st.selectbox("Target key", keys, index=current_idx, format_func=lambda k: f"{k} {'minor' if k.islower() else 'major'}")
+            def key_label(k: str) -> str:
+                name = k[0].upper() + k[1:] + (" minor" if is_minor else " major")
+                steps = semitones_to_key(score, k)
+                return f"{name} (as written)" if steps == 0 else f"{name} ({_steps(steps)})"
+
+            target = st.selectbox("Target key", keys, index=current_idx, format_func=key_label)
 
             if target != keys[current_idx]:
                 with st.spinner("Transposing..."):
+                    steps = semitones_to_key(score, target)
                     score = transpose_to_key(score, target)
-                    st.success(f"Transposed to {target}")
+                    st.success(f"Transposed to {_key_name(get_key_signature(score))}, {_steps(steps)}")
         else:
             semitones = st.slider("Semitones", -12, 12, 0)
             if semitones != 0:
                 with st.spinner("Transposing..."):
                     score = transpose_score(score, semitones)
-                    st.success(f"Transposed by {semitones} semitones")
+                    st.success(f"Transposed to {_key_name(get_key_signature(score))}, {_steps(semitones)}")
 
     return score
 
@@ -239,8 +271,15 @@ HARMONY_PARTS = ["Lead", "Tenor", "Baritone", "Bass", "All"]
 
 
 def _score_signature(score) -> int:
-    """Cheap fingerprint so stale analysis results aren't shown for a changed score."""
-    return hash(tuple(p.nameWithOctave for p in score.pitches))
+    """Cheap fingerprint so stale results aren't shown for a changed score."""
+    title = score.metadata.title if score.metadata else None
+    parts = [
+        [(e.offset, e.quarterLength, [p.nameWithOctave for p in getattr(e, "pitches", ())],
+          getattr(e, "number", None), getattr(e, "direction", None))
+         for e in part.recurse().getElementsByClass(["GeneralNote", "MetronomeMark", "Repeat"])]
+        for part in score.parts
+    ]
+    return hash(repr((title, parts)))
 
 
 def _harmony_ui(score, from_omr: bool):
@@ -317,7 +356,7 @@ def _show_harmony_results(state, part, score):
     flagged = analysis.flagged()
 
     col1, col2, col3 = st.columns(3)
-    col1.metric("Key used", str(get_key_signature(score)))
+    col1.metric("Key used", _key_name(get_key_signature(score)))
     col2.metric("Chord changes", len(analysis.changes()))
     col3.metric("Spots to check", len(flagged))
     st.caption(
@@ -394,72 +433,103 @@ def _generate_tracks_ui(score):
         help="MIDI is fastest. WAV/MP3 use synthesized audio.",
     )
 
+    # Results are kept between runs: every click, a download included, runs
+    # the script again, and the other tracks would be gone after the first.
+    signature = _score_signature(score)
     if st.button("🎼 Generate Learning Tracks", type="primary", width="stretch"):
         with st.spinner("Generating learning tracks..."):
             try:
-                tracks = generate_learning_tracks(score)
+                with tempfile.TemporaryDirectory(prefix="learning_") as tmpdir:
+                    midis = {name: path.read_bytes()
+                             for name, path in generate_learning_tracks(score, tmpdir).items()}
             except Exception as e:
                 st.error(f"Failed to generate tracks: {e}")
                 return
+        st.session_state["tracks"] = {"signature": signature, "MIDI": midis}
 
-        st.success(f"Generated {len(tracks)} tracks!")
-
-        for part_name, midi_path in tracks.items():
-            with st.expander(f"🎤 {part_name}", expanded=True):
-                if output_format == "MIDI":
-                    midi_bytes = midi_path.read_bytes()
-                    st.download_button(
-                        f"Download {part_name} MIDI",
-                        data=midi_bytes,
-                        file_name=f"{part_name.lower().replace(' ', '_')}.mid",
-                        mime="audio/midi",
-                        key=f"dl_{part_name}",
-                    )
-                else:
-                    fmt = output_format.lower()
-                    with st.spinner(f"Synthesizing {part_name} audio..."):
-                        audio_path = midi_to_audio(str(midi_path), fmt)
-                    audio_bytes = audio_path.read_bytes()
-                    mime = "audio/wav" if fmt == "wav" else "audio/mpeg"
-                    st.audio(audio_bytes, format=mime)
-                    st.download_button(
-                        f"Download {part_name} {output_format}",
-                        data=audio_bytes,
-                        file_name=f"{part_name.lower().replace(' ', '_')}.{fmt}",
-                        mime=mime,
-                        key=f"dl_{part_name}",
-                    )
+    tracks = st.session_state.get("tracks")
+    if tracks and tracks["signature"] != signature:
+        st.info("The score changed. Click **Generate Learning Tracks** again.")
+    elif tracks:
+        _show_tracks(tracks, output_format)
 
     st.divider()
+    _export_ui(score, signature)
+
+
+def _show_tracks(tracks: dict, output_format: str):
+    st.success(f"Generated {len(tracks['MIDI'])} tracks!")
+    rendered = tracks.setdefault(output_format, {})
+    ext = output_format.lower()
+    mime = {"midi": "audio/midi", "wav": "audio/wav", "mp3": "audio/mpeg"}[ext]
+    for name, midi in tracks["MIDI"].items():
+        with st.expander(f"🎤 {name}", expanded=True):
+            if name not in rendered:
+                with st.spinner(f"Synthesizing {name} audio..."):
+                    try:
+                        rendered[name] = _render_audio(midi, ext)
+                    except Exception as e:
+                        st.error(f"Couldn't make the {output_format} file: {e}")
+                        continue
+            if ext != "midi":
+                st.audio(rendered[name], format=mime)
+            st.download_button(
+                f"Download {name} {output_format}",
+                data=rendered[name],
+                file_name=f"{name.lower().replace(' ', '_')}.{'mid' if ext == 'midi' else ext}",
+                mime=mime,
+                key=f"dl_{name}_{ext}",
+            )
+
+
+def _render_audio(midi: bytes, ext: str) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="learning_") as tmpdir:
+        midi_path = Path(tmpdir) / "track.mid"
+        midi_path.write_bytes(midi)
+        return midi_to_audio(str(midi_path), ext).read_bytes()
+
+
+def _export_ui(score, signature):
     st.subheader("📄 Export Transposed Score")
+
+    exports = st.session_state.get("exports")
+    if not exports or exports["signature"] != signature:
+        exports = st.session_state["exports"] = {"signature": signature}
 
     col1, col2 = st.columns(2)
     with col1:
         if st.button("Export as PDF", width="stretch"):
-            with st.spinner("Rendering PDF (this may take a moment)..."):
+            with st.spinner("Rendering PDF (this may take a moment)..."), \
+                    tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
                 try:
-                    result = score_to_pdf(score)
-                    pdf_path, error_detail = result
+                    pdf_path, error_detail = score_to_pdf(score, str(Path(tmpdir) / "score.pdf"))
+                    if pdf_path:
+                        exports["pdf"] = pdf_path.read_bytes()
                 except Exception as e:
                     pdf_path, error_detail = None, str(e)
-            if pdf_path:
-                st.download_button(
-                    "Download PDF",
-                    data=pdf_path.read_bytes(),
-                    file_name="transposed_score.pdf",
-                    mime="application/pdf",
-                    key="dl_pdf",
-                )
-            else:
+            if not pdf_path:
                 st.error(f"PDF export failed: {error_detail}")
+        if "pdf" in exports:
+            st.download_button(
+                "Download PDF",
+                data=exports["pdf"],
+                file_name="transposed_score.pdf",
+                mime="application/pdf",
+                key="dl_pdf",
+            )
     with col2:
         if st.button("Export as MusicXML", width="stretch"):
-            with st.spinner("Exporting MusicXML..."):
-                mxml_path = Path(tempfile.mktemp(suffix=".musicxml"))
-                score.write("musicxml", fp=str(mxml_path))
+            with st.spinner("Exporting MusicXML..."), \
+                    tempfile.TemporaryDirectory(prefix="barbershop_") as tmpdir:
+                mxml_path = Path(tmpdir) / "score.musicxml"
+                try:
+                    exports["mxml"] = score_to_musicxml(score, str(mxml_path)).read_bytes()
+                except Exception as e:
+                    st.error(f"MusicXML export failed: {e}")
+        if "mxml" in exports:
             st.download_button(
                 "Download MusicXML",
-                data=mxml_path.read_bytes(),
+                data=exports["mxml"],
                 file_name="transposed_score.musicxml",
                 mime="application/xml",
                 key="dl_mxml",

@@ -4,20 +4,58 @@ import copy
 from pathlib import Path
 import re
 import tempfile
+import zipfile
+from xml.etree import ElementTree
 
-from music21 import converter, interval, layout, midi, note, stream, key
+import mido
+from music21 import converter, harmony, interval, key, layout, midi, note, pitch, stream
 
-from src.voices import BARBERSHOP_PARTS, split_voices
+from src.omr_repair import is_from_omr
+from src.playback import play_order, unfold
+from src.voices import BARBERSHOP_PARTS, bar_length, split_voices
+
+
+class ScoreError(ValueError):
+    """The file can't be used; the message says why in plain words."""
 
 
 def load_score(file_path: str) -> stream.Score:
-    score = converter.parse(file_path)
+    """Read a MusicXML/MXL file, or raise ``ScoreError`` with a reason."""
+    try:
+        score = converter.parse(file_path)
+    except Exception as e:
+        raise ScoreError(_why_unreadable(Path(file_path), e)) from e
+    if not isinstance(score, stream.Score) or not score.recurse().notes:
+        raise ScoreError("The file opened, but there are no notes in it.")
     md = score.metadata
     if md is not None and _is_junk_movement_name(md.movementName, file_path):
         # Otherwise it prints as the PDF's subtitle and is written back into
         # exported MusicXML, where it looks like a real movement title.
         md.movementName = None
     return score
+
+
+def _why_unreadable(path: Path, error: Exception) -> str:
+    """What is wrong with a file music21 couldn't read, and what to do."""
+    again = "Export it again as MusicXML from your notation program."
+    data = path.read_bytes()
+    if not data.strip():
+        return f"The file is empty. {again}"
+    if data[:4] == b"%PDF":
+        return "This is a PDF with a different file ending. Rename it to .pdf and upload it again."
+    if data[:4] == b"MThd":
+        return "This is a MIDI file, which has no staves to read. Upload MusicXML instead."
+    if path.suffix.lower() == ".mxl" and not zipfile.is_zipfile(path):
+        return f"The file ends in .mxl but isn't compressed MusicXML, or it was cut off. {again}"
+    if path.suffix.lower() == ".mxl":
+        return f"There is no readable score inside this .mxl file ({error}). {again}"
+    try:
+        root = ElementTree.fromstring(data).tag
+    except ElementTree.ParseError as e:
+        return f"The file is damaged or incomplete, or isn't MusicXML ({e}). {again}"
+    if root not in ("score-partwise", "score-timewise"):
+        return f"This isn't a MusicXML score (it starts with <{root}>). {again}"
+    return f"The score has something in it that can't be read: {error}"
 
 
 # A movement title that is a file name: music21 sets the file's own name when
@@ -53,24 +91,117 @@ def get_key_signature(score: stream.Score) -> key.Key:
     return analysis
 
 
+# Every major key has a spelling with at most this many sharps or flats.
+_MOST_ACCIDENTALS = 6
+_TONIC_NAMES = ["C", "G", "D", "A", "E", "B", "F#", "C#", "G#", "D#", "A#",
+                "F", "B-", "E-", "A-", "D-", "G-", "C-"]
+
+
+def _transposing_interval(score: stream.Score, semitones: int,
+                          target: pitch.Pitch | None = None) -> interval.Interval:
+    """The interval that moves the score by ``semitones`` and reads best.
+
+    A semitone count doesn't say how to spell the result: C up one could be
+    C# or Db, and counting alone turns a D# into an Eb and Ab into the
+    nonexistent key of G# (8 sharps).  An interval between two named tonics
+    keeps every spelling, so this picks the tonic name that leaves every key
+    in the song (it may change key) with the fewest accidentals.  ``target``,
+    if given, is used unless its key needs more than six of them.
+    """
+    current = get_key_signature(score)
+    signatures = [ks.sharps for ks in score.recurse().getElementsByClass(key.KeySignature)]
+    signatures = signatures or [current.sharps]
+    home = _fifths(current.tonic)
+
+    def accidentals(name: str) -> int:
+        sizes = [abs(s + _fifths(pitch.Pitch(name)) - home) for s in signatures]
+        # A key that would need more than six is respelled: see below.
+        return sum(12 - size if size > _MOST_ACCIDENTALS else size for size in sizes)
+
+    wanted = (current.tonic.pitchClass + semitones) % 12
+    names = [n for n in _TONIC_NAMES if pitch.Pitch(n).pitchClass == wanted]
+    flats = signatures[0] < 0
+    best = min(names, key=lambda n: (accidentals(n), (_fifths(pitch.Pitch(n)) < 0) != flats))
+    if target is not None and target.pitchClass == wanted and abs(
+            signatures[0] + _fifths(target) - home) <= _MOST_ACCIDENTALS:
+        best = target.name
+    start = pitch.Pitch(current.tonic.name, octave=4)
+    end = next(p for octave in range(2, 7) for p in [pitch.Pitch(best, octave=octave)]
+               if round(p.ps - start.ps) == semitones)
+    return interval.Interval(start, end)
+
+
+def _fifths(tonic: pitch.Pitch) -> int:
+    """Place on the circle of fifths (C = 0, G = 1, F = -1)."""
+    return "FCGDAEB".index(tonic.step) - 1 + 7 * int(tonic.alter)
+
+
+def _transpose(score: stream.Score, by: interval.Interval) -> stream.Score:
+    out = score.transpose(by)
+    for part in out.parts:
+        _respell_impossible_keys(part)
+    for old, new in zip(score.recurse().notes, out.recurse().notes):
+        if isinstance(new, harmony.Harmony):
+            continue
+        for p, q in zip(old.pitches, new.pitches):
+            # No double sharps or flats the original didn't have.
+            if abs(q.alter) > 1 >= abs(p.alter):
+                q.simplifyEnharmonic(inPlace=True)
+    return out
+
+
+def _respell_impossible_keys(part: stream.Part) -> None:
+    """Rewrite sections in keys of 7 or more sharps or flats: Bbb major is A major.
+
+    A song that lifts from C to Db has no single interval down to Ab that
+    also spells the second key sensibly (Ab, then Bbb), so that section is
+    respelled by itself.
+    """
+    shift = None
+    for m in part.getElementsByClass(stream.Measure):
+        for ks in list(m.getElementsByClass(key.KeySignature)):
+            shift = None
+            if abs(ks.sharps) > _MOST_ACCIDENTALS:
+                shift = interval.Interval("d2" if ks.sharps > 0 else "-d2")
+                new = key.KeySignature(ks.sharps - 12 if ks.sharps > 0 else ks.sharps + 12)
+                m.replace(ks, new.asKey(ks.mode) if isinstance(ks, key.Key) else new)
+        if shift is not None:
+            for n in m.recurse().notes:
+                n.transpose(shift, inPlace=True)
+
+
 def transpose_score(score: stream.Score, semitones: int) -> stream.Score:
     """Transpose the entire score by the given number of semitones."""
     if semitones == 0:
         return score
-    i = interval.ChromaticInterval(semitones)
-    return score.transpose(i)
+    return _transpose(score, _transposing_interval(score, semitones))
+
+
+def semitones_to_key(score: stream.Score, target_key_str: str) -> int:
+    """The shortest way to a key: between 5 semitones down and 6 up.
+
+    Voices only stretch so far: C to Bb is a step down, not a seventh up.
+    """
+    target = key.Key(target_key_str)
+    up = (target.tonic.pitchClass - get_key_signature(score).tonic.pitchClass) % 12
+    return up if up <= 6 else up - 12
 
 
 def transpose_to_key(score: stream.Score, target_key_str: str) -> stream.Score:
-    """Transpose the score to a target key."""
-    current = get_key_signature(score)
-    target = key.Key(target_key_str)
-    i = interval.Interval(current.tonic, target.tonic)
-    return score.transpose(i)
+    """Transpose the score to a target key, by the shortest way there."""
+    semitones = semitones_to_key(score, target_key_str)
+    target = key.Key(target_key_str).tonic
+    if semitones == 0 and target.name == get_key_signature(score).tonic.name:
+        return score
+    return _transpose(score, _transposing_interval(score, semitones, target))
 
 
 def score_to_midi(score: stream.Score, output_path: str | None = None) -> Path:
-    """Export the full score to a MIDI file."""
+    """Export a score to a MIDI file, each part on a channel of its own.
+
+    On a shared channel two parts singing the same pitch are one note: the
+    first to stop silences both.
+    """
     if output_path is None:
         output_path = tempfile.mktemp(suffix=".mid", prefix="barbershop_")
     output_path = Path(output_path)
@@ -79,55 +210,54 @@ def score_to_midi(score: stream.Score, output_path: str | None = None) -> Path:
     mf.open(str(output_path), "wb")
     mf.write()
     mf.close()
+
+    mid = mido.MidiFile(str(output_path))
+    channels = [c for c in range(16) if c != 9]  # 9 is percussion
+    voices = [t for t in mid.tracks if any(m.type == "note_on" for m in t)]
+    for i, track in enumerate(voices):
+        for j, m in enumerate(track):
+            if not m.is_meta and hasattr(m, "channel"):
+                track[j] = m.copy(channel=channels[i % len(channels)])
+    mid.save(str(output_path))
     return output_path
 
 
-def part_to_midi(part: stream.Part, output_path: str | None = None) -> Path:
-    """Export a single part to a MIDI file."""
-    if output_path is None:
-        output_path = tempfile.mktemp(suffix=".mid", prefix="barbershop_part_")
-    output_path = Path(output_path)
+_FEATURED, _BACKGROUND, _FULL_MIX = 100, 40, 90
 
-    s = stream.Score()
-    s.append(part)
-    mf = midi.translate.music21ObjectToMidiFile(s)
-    mf.open(str(output_path), "wb")
-    mf.write()
-    mf.close()
-    return output_path
+
+def playback_warnings(score: stream.Score) -> list[str]:
+    """Repeats or jumps in the score that the tracks can't follow."""
+    return play_order(list(score.parts))[1]
 
 
 def generate_learning_tracks(
-    score: stream.Score,
+    score: stream.Score, output_dir: str | None = None,
 ) -> dict[str, Path]:
-    """Generate individual MIDI learning tracks per part.
+    """Generate individual MIDI learning tracks per part, plus the full mix.
 
-    Each track has the featured part at full volume and others reduced.
+    Each track has the featured part at full volume and others reduced.  All
+    of them, the full mix included, are the same performance of the same four
+    parts, so they can be used together: same repeats, same length.
     """
-    parts = identify_parts(score)
-    tracks = {}
+    output_dir = Path(output_dir or tempfile.mkdtemp(prefix="learning_"))
+    split = split_voices(score)
+    # One staff can't be told apart into parts: play it whole, feature nothing.
+    separated = split.layout != "unrecognized"
+    parts = split.parts if separated else {str(i): p for i, p in enumerate(score.parts)}
+    order, _ = play_order(list(score.parts))
+    performed = dict(zip(parts, unfold(list(parts.values()), order)))
 
-    for featured_name, featured_part in parts.items():
-        learning_score = stream.Score()
+    def render(name: str, velocity) -> Path:
+        mix = stream.Score()
+        for part_name, part in performed.items():
+            for n in part.recurse().notes:
+                n.volume.velocity = velocity(part_name)
+            mix.insert(0, part)
+        return score_to_midi(mix, str(output_dir / f"{name.lower().replace(' ', '_')}.mid"))
 
-        for part_name, part in parts.items():
-            track = part.coreCopyAsDerivation("learning_track")
-            if part_name == featured_name:
-                for n in track.flatten().notes:
-                    n.volume.velocity = 100
-            else:
-                for n in track.flatten().notes:
-                    n.volume.velocity = 40
-
-            learning_score.append(track)
-
-        midi_path = score_to_midi(
-            learning_score,
-            tempfile.mktemp(suffix=f"_{featured_name}.mid", prefix="learning_"),
-        )
-        tracks[featured_name] = midi_path
-
-    tracks["Full Mix"] = score_to_midi(score)
+    tracks = {name: render(name, lambda p, n=name: _FEATURED if p == n else _BACKGROUND)
+              for name in performed if separated}
+    tracks["Full Mix"] = render("Full Mix", lambda p: _FULL_MIX)
     return tracks
 
 
@@ -243,6 +373,55 @@ def _staves_as_parts(score: stream.Score) -> stream.Score:
     return out
 
 
+def _joining_split_bars(score: stream.Score) -> stream.Score:
+    """Engraving copy where the second half of a split bar continues the first.
+
+    A bar broken by a repeat sign or double bar is two short measures in the
+    file.  musicxml2ly fills up every short measure to a full bar unless the
+    next one is marked implicit, so without the mark each split bar pushes
+    everything after it (chord names included) out of place.
+    """
+    parts = [list(p.getElementsByClass(stream.Measure)) for p in score.parts]
+    halves = [i for i in range(2, min(map(len, parts), default=0))
+              if all(_completes(ms, i) for ms in parts)]
+    if not halves:
+        return score
+    out = copy.deepcopy(score)
+    for p in out.parts:
+        ms = list(p.getElementsByClass(stream.Measure))
+        for i in halves:
+            ms[i].showNumber = stream.enums.ShowNumber.NEVER
+    return out
+
+
+def _completes(measures: list[stream.Measure], i: int) -> bool:
+    """Whether bar ``i`` is the rest of a bar that ``i - 1`` started."""
+    full = bar_length(measures[i])
+    if full is None:
+        return False
+    first, second = float(measures[i - 1].highestTime), float(measures[i].highestTime)
+    # Of three short bars in a row only the first two make a pair.
+    before = float(measures[i - 2].highestTime) if i >= 3 else full
+    return (0 < first < full and 0 < second < full and abs(first + second - full) < 1e-6
+            and not (before < full and abs(before + first - full) < 1e-6))
+
+
+_REGULAR_BARLINE = re.compile(r"[ \t]*<bar-style>regular</bar-style>\n?")
+_NAME = re.compile(r'instrumentName = "([^"]*)"')
+
+
+def _with_room_for_names(ly: str, short_indent: bool) -> str:
+    """Indent the first system enough for the longest staff name.
+
+    LilyPond's default indent runs "Tenor / Lead" off the edge of the page.
+    """
+    longest = max((len(n) for n in _NAME.findall(ly)), default=0)
+    settings = f"indent = {min(max(15, 4 + 1.9 * longest), 60):g}\\mm"
+    if short_indent:  # the abbreviated names ("Br/Bs") on later systems
+        settings += " short-indent = 12\\mm"
+    return ly.replace("\\layout {}", "\\layout { " + settings + " }")
+
+
 _STANZA = re.compile(r'\\set stanza = "[^"]*" ')
 _UPPER_VOICE = re.compile(r'\\context Voice = "(\w+)" \{\s*\\voiceOne')
 # musicxml2ly restarts the stanza count per voice; the lyric line number
@@ -276,8 +455,6 @@ def _study_layout(ly: str, chord_track: str | None, lyrics_above) -> str:
             line = line.replace("\\new Lyrics", f'\\new Lyrics \\with {{ alignAboveContext = "{staff}" }}', 1)
         out_lines.append(_STANZA.sub("", line))
     ly = "\n".join(out_lines) + "\n"
-    # Room for the abbreviated staff names ("Br/Bs") on later systems.
-    ly = ly.replace("\\layout {}", "\\layout { short-indent = 12\\mm }")
     if chord_track:
         start = ly.find("\\score {")
         bracket = ly.find("<<", start)
@@ -330,17 +507,113 @@ def _without_lone_verse_number(ly: str) -> str:
     return _STANZA.sub("", ly)
 
 
+def score_to_musicxml(score: stream.Score, output_path: str) -> Path:
+    """Write the score as MusicXML, overlong bars included."""
+    return Path(_within_bars(score).write("musicxml", fp=str(output_path)))
+
+
+def _within_bars(score: stream.Score) -> stream.Score:
+    """The score with notes and rests cut off at the end of their bar.
+
+    OMR often gives a bar too many beats.  music21 ties what runs over into
+    the next bar, on top of the notes there, and stops with an error if the
+    next bar has no voice of the same number.  Notes that begin after the
+    bar's end are written as they are, so a bar can still show too many beats.
+    """
+    def running_over(sc):
+        for m in sc.recurse().getElementsByClass(stream.Measure):
+            end = m.barDuration.quarterLength
+            for line in (m, *m.voices):
+                for e in line.notesAndRests:
+                    late = e.offset >= end
+                    if e.offset + e.quarterLength > end and (e.isRest or not late):
+                        yield line, e, end - e.offset
+    if next(running_over(score), None) is None:
+        return score
+    score = copy.deepcopy(score)
+    for line, e, room in list(running_over(score)):
+        if room > 0:
+            e.quarterLength = room
+        else:
+            line.remove(e)
+    return score
+
+
+def _with_full_bars(score: stream.Score) -> stream.Score:
+    """Engraving copy where every voice lasts exactly as long as its bar.
+
+    LilyPond counts beats to place the barlines.  After one misread bar they
+    are off for the rest of the song, and it can't break lines there.  The
+    first bar is left alone, as it can be a pickup, and so are bars split in
+    two (see ``_joining_split_bars``).
+    """
+    out = copy.deepcopy(score)
+    for part in out.parts:
+        measures = list(part.getElementsByClass(stream.Measure))
+        second_half = [m.showNumber == stream.enums.ShowNumber.NEVER for m in measures] + [False]
+        for i, m in enumerate(measures):
+            if i == 0 or second_half[i] or second_half[i + 1]:
+                continue
+            length = m.barDuration.quarterLength
+            for line in (list(m.voices) or [m]):
+                events = [e for e in line.notesAndRests if not isinstance(e, harmony.ChordSymbol)]
+                for e in events:
+                    if e.offset >= length:
+                        line.remove(e)
+                    elif e.offset + e.quarterLength > length:
+                        e.quarterLength = length - e.offset
+                end = max((e.offset + e.quarterLength for e in events if e.offset < length), default=0)
+                if end < length:
+                    line.insert(end, note.Rest(quarterLength=length - end))
+                line.coreElementsChanged()  # or it still reports its old length
+    return out
+
+
+def _without_open_tuplets(xml: str) -> str:
+    """MusicXML without tuplet brackets that start or stop only.
+
+    A misread triplet can lack its first or last note, and musicxml2ly
+    crashes on a bracket without an end.  The notes keep their lengths.
+    """
+    root = ElementTree.fromstring(xml)
+    lonely = []
+    for m in root.iter("measure"):
+        started: dict[tuple, tuple] = {}
+        for n in m.iter("note"):
+            for notations in n.findall("notations"):
+                for t in notations.findall("tuplet"):
+                    where = (n.findtext("voice"), n.findtext("staff"), t.get("number"))
+                    before = started.pop(where, None)
+                    if t.get("type") == "start":
+                        started[where] = (notations, t)
+                        if before:
+                            lonely.append(before)
+                    elif not before:
+                        lonely.append((notations, t))
+        lonely += started.values()
+    if not lonely:
+        return xml
+    for notations, t in lonely:
+        notations.remove(t)
+    return ElementTree.tostring(root, encoding="unicode", xml_declaration=True)
+
+
 def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_path,
              chord_track, lyrics_above) -> str | None:
     """MusicXML -> LilyPond -> PDF; returns an error message, or None on success."""
     import subprocess
 
     mxml_path = tmpdir / "score.musicxml"
-    engraved = _staves_as_parts(_without_chord_labels(score) if chord_track else score)
-    engraved.write("musicxml", fp=str(mxml_path))
+    engraved = _joining_split_bars(_without_chord_labels(score) if chord_track else score)
+    if is_from_omr(score):
+        engraved = _with_full_bars(engraved)
+    engraved = _staves_as_parts(engraved)
+    score_to_musicxml(engraved, str(mxml_path))
     ly_path = mxml_path.with_suffix(".ly")
-    mxml_path.write_text(_without_placeholder_header(mxml_path.read_text(encoding="utf-8")),
-                         encoding="utf-8")
+    xml = _without_placeholder_header(mxml_path.read_text(encoding="utf-8"))
+    # music21 writes a style on every barline it read; "regular" would be
+    # printed over the repeat dots of a 1st ending.
+    mxml_path.write_text(_without_open_tuplets(_REGULAR_BARLINE.sub("", xml)), encoding="utf-8")
     result = subprocess.run([musicxml2ly_path, "-o", str(ly_path), str(mxml_path)],
                             capture_output=True, text=True, timeout=120)
     if result.returncode != 0 or not ly_path.exists():
@@ -350,7 +623,7 @@ def _engrave(score, tmpdir: Path, output_path: Path, lilypond_path, musicxml2ly_
         ly = _study_layout(ly, chord_track, set(lyrics_above))
     else:
         ly = _without_lone_verse_number(ly)
-    ly_path.write_text(ly)
+    ly_path.write_text(_with_room_for_names(ly, bool(chord_track or lyrics_above)))
     result = subprocess.run([lilypond_path, "--pdf", "-o", str(output_path.with_suffix("")),
                              str(ly_path)], capture_output=True, text=True, timeout=120)
     if output_path.exists():
