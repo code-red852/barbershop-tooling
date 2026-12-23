@@ -17,6 +17,7 @@ from src.score_processor import (
     score_to_midi,
     generate_learning_tracks,
     score_to_pdf,
+    score_title,
     BARBERSHOP_PARTS,
 )
 from src.audio_generator import midi_to_audio
@@ -157,8 +158,7 @@ def _parse_score(path: Path):
             # OMR output has no title; the file name beats "Untitled" on exports.
             if score.metadata is None:
                 score.insert(0, metadata.Metadata())
-            if not score.metadata.title or score.metadata.title.startswith("Music21"):
-                score.metadata.title = Path(path).stem.replace("_", " ")
+            score.metadata.title = score_title(score, path)
             st.success("Score loaded successfully!")
             return score
         except Exception as e:
