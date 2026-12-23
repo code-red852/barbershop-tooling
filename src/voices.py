@@ -20,7 +20,7 @@ import copy
 import re
 from dataclasses import dataclass, field
 
-from music21 import chord, clef, harmony, note, stream, tempo
+from music21 import bar, chord, clef, harmony, note, spanner, stream, tempo
 
 BARBERSHOP_PARTS = ["Tenor", "Lead", "Baritone", "Bass"]
 
@@ -54,8 +54,8 @@ class VoiceSplit:
 
 def split_voices(score: stream.Score) -> VoiceSplit:
     """Split ``score`` into Tenor/Lead/Baritone/Bass monophonic parts."""
-    staves = [p for p in score.parts if p.recurse().notesAndRests]
     warnings: list[str] = []
+    staves = _choose_staves(list(score.parts), warnings)
     chord_symbols = _collect_chord_symbols(score)
 
     if not staves:
@@ -63,26 +63,26 @@ def split_voices(score: stream.Score) -> VoiceSplit:
 
     suspect: set[int] = set()
     alerts: list[str] = []
-    for i, staff in enumerate(staves[:4]):
+    for i, staff in enumerate(staves):
         _check_clefs(staff, _staff_label(staff, i), alerts, suspect)
-    _check_staff_agreement(staves[:4], warnings, suspect)
+    _check_staff_agreement(staves, warnings, suspect)
 
     measure_offsets = [m.offset for m in staves[0].getElementsByClass(stream.Measure)]
 
-    if len(staves) >= 4:
+    if len(staves) == 4:
         names = _names_for_four_staves(staves, warnings)
-        if len(staves) > 4:
-            extra = ", ".join(_staff_label(s, i) for i, s in enumerate(staves[4:], start=4))
-            warnings.append(f"Score has {len(staves)} staves; ignored extra staves: {extra}.")
         parts = {}
-        for staff, name in zip(staves[:4], names):
+        for staff, name in zip(staves, names):
             which = "bottom" if name == "Bass" else "top"
             parts[name] = _extract_single_line(staff, name, which, measure_offsets, warnings, suspect)
         return VoiceSplit(_ordered(parts), "4-staff", warnings, chord_symbols, suspect, alerts)
 
     if len(staves) == 2:
         top, bottom = staves
-        if _average_ps(top) < _average_ps(bottom):
+        named = [_voices_from_name(s.partName) for s in staves]
+        if named == [_LOWER_PAIR, _UPPER_PAIR]:
+            top, bottom = bottom, top
+        elif named != [_UPPER_PAIR, _LOWER_PAIR] and _average_ps(top) < _average_ps(bottom):
             warnings.append("The first staff sounds lower than the second; swapped them.")
             top, bottom = bottom, top
         tenor, lead = _split_staff(top, "Tenor", "Lead", measure_offsets, warnings, suspect)
@@ -125,10 +125,51 @@ def split_voices(score: stream.Score) -> VoiceSplit:
 # Staff naming
 # --------------------------------------------------------------------------
 
+_UPPER_PAIR = ("Tenor", "Lead")
+_LOWER_PAIR = ("Baritone", "Bass")
+
+
+def _choose_staves(parts: list[stream.Part], warnings: list[str]) -> list[stream.Part]:
+    """The staves that carry the quartet, at most four.
+
+    Scores also hold staves that aren't the quartet: a solo line, a piano
+    reduction, an empty staff.  Staff names say which is which; without
+    usable names, the first four staves with notes are the best guess.
+    """
+    staves = [p for p in parts if p.recurse().notes]
+    named = [_voices_from_name(p.partName) for p in staves]
+    chosen = staves[:4]
+    for wanted in ([_UPPER_PAIR, _LOWER_PAIR], [(v,) for v in BARBERSHOP_PARTS]):
+        if all(named.count(w) == 1 for w in wanted):
+            chosen = [p for p, n in zip(staves, named) if n in wanted]
+            break
+    ignored = [_staff_label(p, i) for i, p in enumerate(staves) if not any(p is c for c in chosen)]
+    if ignored:
+        warnings.append(f"Score has {len(staves)} staves; ignored extra staves: {', '.join(ignored)}.")
+    return chosen
+
+
+def _voices_from_name(name: str | None) -> tuple[str, ...]:
+    """Voices a staff name lists: "Lead" -> (Lead,), "Bari / Bass" -> (Baritone, Bass)."""
+    found = []
+    for piece in re.split(r"[/&+,|]|\band\b", (name or "").lower()):
+        voice = _voice_from_name(piece)
+        if voice and voice not in found:
+            found.append(voice)
+    return tuple(sorted(found, key=BARBERSHOP_PARTS.index))
+
+
 def _names_for_four_staves(staves: list[stream.Part], warnings: list[str]) -> list[str]:
     """Use staff names when they clearly name the four parts, else staff order."""
     by_name = [_voice_from_name(s.partName) for s in staves[:4]]
     if sorted(n for n in by_name if n) == sorted(BARBERSHOP_PARTS):
+        return by_name  # type: ignore[return-value]
+    missing = [v for v in BARBERSHOP_PARTS if v not in by_name]
+    if len(missing) == 1 and by_name.count(None) == 1:
+        index = by_name.index(None)
+        warnings.append(f"{_staff_label(staves[index], index)} doesn't name a part; "
+                        f"took it as {missing[0]}, the one part no other staff is named for.")
+        by_name[index] = missing[0]
         return by_name  # type: ignore[return-value]
     if any(by_name):
         warnings.append(
@@ -144,7 +185,10 @@ def _voice_from_name(name: str | None) -> str | None:
     tokens = re.findall(r"[a-z]+", name.lower())
     if not tokens:
         return None
-    return _NAME_TOKENS.get(tokens[0])
+    # "Lead (Melody)" starts with the part; "1st Tenor" and "High Lead" don't.
+    # Past the first word only full names count: a stray "b" or "t" is no part.
+    return _NAME_TOKENS.get(tokens[0]) or next(
+        (_NAME_TOKENS[t] for t in tokens[1:] if len(t) > 2 and t in _NAME_TOKENS), None)
 
 
 # Names OMR tools and notation programs give staves they couldn't name.
@@ -211,6 +255,77 @@ def _voice_sort_key(line: tuple[str, list]) -> tuple[float, int]:
     return (float("inf"), vid)
 
 
+def _stem_vote(line: tuple[str, list]) -> int:
+    """+1 if the line's stems mostly point up, -1 if down, 0 if there are none."""
+    dirs = [getattr(e, "stemDirection", None) for _, e in line[1]]
+    diff = dirs.count("up") - dirs.count("down")
+    return (diff > 0) - (diff < 0)
+
+
+class _LineOrder:
+    """Decides which of a staff's two lines is the upper part.
+
+    What makes a line the Tenor's is how it is written (stems up), not how
+    high it sounds: the Lead crosses above the Tenor, the Bari dips below the
+    Bass, and a part singing alone has no pitch to compare with.  So stems
+    decide first.  Without stems (whole notes, rests), the voice number does,
+    as long as it has meant the same line through the staff; OMR numbers
+    voices unpredictably, and there pitch is the last resort.
+    """
+
+    def __init__(self, measures: list[stream.Measure]):
+        self.votes: dict[tuple[str, str], list[int]] = {}
+        for m in measures:
+            lines = _measure_lines(m)
+            if len(lines) != 2:
+                continue
+            above = self._by_stems(*lines)
+            if above is None:
+                pitches = [_sounding(events) for _, events in lines]
+                if not all(pitches):
+                    continue
+                diff = sum(pitches[0]) / len(pitches[0]) - sum(pitches[1]) / len(pitches[1])
+                if diff == 0:
+                    continue
+                above = diff > 0
+            self._vote(lines[0][0], lines[1][0], above)
+
+    def _vote(self, a: str, b: str, above: bool) -> None:
+        self.votes.setdefault((a, b), []).append(1 if above else -1)
+        self.votes.setdefault((b, a), []).append(-1 if above else 1)
+
+    @staticmethod
+    def _by_stems(a, b) -> bool | None:
+        diff = _stem_vote(a) - _stem_vote(b)
+        if diff == 0:
+            return None
+        # One line alone with stems (the other rests) counts as well.
+        return diff > 0
+
+    def _by_voice_id(self, a: str, b: str) -> bool | None:
+        votes = self.votes.get((a, b), [])
+        if votes:
+            net = sum(votes)
+            # Two bars in three must agree; crossings are the exception.
+            return net > 0 if net and abs(net) * 3 >= len(votes) else None
+        # No bar shows both lines: go by the usual numbering (upper voice first).
+        try:
+            return int(a) < int(b)
+        except ValueError:
+            return None
+
+    def arrange(self, lines: list) -> list:
+        """The bar's lines from upper to lower part."""
+        lines = sorted(lines, key=_voice_sort_key)
+        if len(lines) != 2:
+            return lines
+        a, b = lines
+        above = self._by_stems(a, b)
+        if above is None:
+            above = self._by_voice_id(a[0], b[0])
+        return [b, a] if above is False else lines
+
+
 def _pick(element: note.GeneralNote, which: str) -> note.GeneralNote:
     """Copy one line's note out of an element: top or bottom of a chord."""
     if isinstance(element, chord.Chord):
@@ -233,9 +348,13 @@ def _new_measure_like(measure: stream.Measure) -> stream.Measure:
     m.paddingLeft = measure.paddingLeft
     m.paddingRight = measure.paddingRight
     for e in measure.getElementsNotOfClass([stream.Voice, note.GeneralNote]):
-        if isinstance(e, harmony.Harmony):
+        if isinstance(e, (harmony.Harmony, bar.Barline)):
             continue
         m.insert(e.offset, copy.deepcopy(e))
+    # Set as barlines, not inserted: an end repeat left among the notes gets
+    # pushed past the bar it closes, and the repeat with it.
+    m.leftBarline = copy.deepcopy(measure.leftBarline)
+    m.rightBarline = copy.deepcopy(measure.rightBarline)
     # Tempo marks sometimes live inside voices; keep them so MIDI tempo survives.
     for v in measure.voices:
         for t in v.getElementsByClass(tempo.MetronomeMark):
@@ -280,6 +399,19 @@ def _place(part: stream.Part, m: stream.Measure, index: int, source: stream.Meas
     part.insert(offset, m)
 
 
+def copy_endings(source: stream.Part, target: stream.Part) -> None:
+    """Copy 1st/2nd ending brackets onto ``target``, which has the same measures."""
+    old = list(source.getElementsByClass(stream.Measure))
+    new = list(target.getElementsByClass(stream.Measure))
+    index = {id(m): i for i, m in enumerate(old)}
+    for br in source.getElementsByClass(spanner.RepeatBracket):
+        covered = [index[id(m)] for m in br.getSpannedElements() if id(m) in index]
+        measures = [new[i] for i in covered if i < len(new)]
+        if measures:
+            target.insert(0, spanner.RepeatBracket(measures, number=br.number,
+                                                   overrideDisplay=br.overrideDisplay))
+
+
 def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
                  measure_offsets: list[float], warnings: list[str],
                  suspect: set[int]) -> tuple[stream.Part, stream.Part]:
@@ -289,6 +421,7 @@ def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
     unison, crowded, extra_voices = [], [], []
     rhythm = _RhythmLog()
     measures = list(staff.getElementsByClass(stream.Measure))
+    order = _LineOrder(measures)
 
     for index, m in enumerate(measures):
         mu, ml = _new_measure_like(m), _new_measure_like(m)
@@ -296,7 +429,7 @@ def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
         up_events, low_events = [], []
 
         if len(lines) >= 2:
-            lines.sort(key=_voice_sort_key)
+            lines = order.arrange(lines)
             if len(lines) > 2:
                 extra_voices.append(m.number)
             up_events = [(o, _pick(e, "top")) for o, e in lines[0][1]]
@@ -316,6 +449,8 @@ def _split_staff(staff: stream.Part, upper_name: str, lower_name: str,
         _place(upper, mu, index, m, measure_offsets)
         _place(lower, ml, index, m, measure_offsets)
 
+    copy_endings(staff, upper)
+    copy_endings(staff, lower)
     pair = f"{upper_name}/{lower_name}"
     rhythm.report(f"{pair} staff", warnings, suspect)
     if unison:
@@ -353,6 +488,7 @@ def _extract_single_line(staff: stream.Part, name: str, which: str,
                 events.append((o, _pick(e, which)))
         _fill(new_m, events, length)
         _place(part, new_m, index, m, measure_offsets)
+    copy_endings(staff, part)
     rhythm.report(name, warnings, suspect)
     if divisi:
         warnings.append(
@@ -410,7 +546,7 @@ def _rhythm_status(measures: list[stream.Measure], index: int) -> tuple[str, flo
     """("ok" | "repair" | "broken", length the bar should have after repair)."""
     m = measures[index]
     length = _measure_length(m)
-    bar = _bar_length(m)
+    bar = bar_length(m)
     lines = _measure_lines(m)
     if bar is None or not lines or abs(length - bar) < _EPS:
         return "ok", length
@@ -454,7 +590,7 @@ def _check_staff_agreement(staves: list[stream.Part], warnings: list[str],
         suspect.update(n for n in disagree if n is not None)
 
 
-def _bar_length(m: stream.Measure) -> float | None:
+def bar_length(m: stream.Measure) -> float | None:
     try:
         return float(m.barDuration.quarterLength)
     except Exception:  # no time signature anywhere

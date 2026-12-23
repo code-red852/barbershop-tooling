@@ -7,8 +7,9 @@ A web tool for barbershop quartets to generate per-part learning tracks from she
 - **PDF Score Import** — Upload PDF scores with automatic optical music recognition (via Audiveris). Needs Audiveris installed on the machine running the app, so it isn't available on Streamlit Community Cloud; upload MusicXML there instead
 - **MusicXML Support** — Direct import of MusicXML/MXL files for maximum accuracy
 - **Per-Part Learning Tracks** — Generates individual tracks for Tenor, Lead, Baritone, and Bass with the featured part prominent and others softened
-- **Full Mix** — Combined track with all four parts
-- **Transposition** — Transpose to any key by name or by semitones
+- **Full Mix** — Combined track with all four parts (solo and piano staves are left out)
+- **Repeats** — Repeats, 1st/2nd endings and D.S./D.C. jumps are sung out, the same way in every track
+- **Transposition** — Transpose to any key by name (the shortest way, up or down) or by semitones
 - **Audio Export** — Download as MIDI, WAV, or MP3
 - **Score Export** — Export transposed scores as PDF (via LilyPond) or MusicXML
 - **Your Part in the Chord** — Names the chord at every change and labels each note of your part with its chord member (R, 3, 5, 7, 6, 9; `p`/`n`/`x` for passing/neighbor/other non-chord tones; `5→7` when a held note changes role). Downloads as an annotated study score (MusicXML or PDF) in the original 2-staff layout: Tenor/Lead on top, Bari/Bass below, chord names above the top staff, and labels above the staff for Tenor and Bari and below it for Lead and Bass. Notes are never split or retied to place a chord name. It lists the spots it's unsure about
@@ -16,7 +17,7 @@ A web tool for barbershop quartets to generate per-part learning tracks from she
 
 ## How the chord labeling works (and where it goes wrong)
 
-Generic chord detection (e.g. `music21`'s `Chord.root()`, or MuseScore's Chord Identifier plugins) stacks thirds and ignores the bass, so C-E-G-A is always "Am7". This tool scores each candidate chord against barbershop conventions instead: the bass usually sings the root or 5th, the barbershop 7th is the most common chord, the key, and continuity with the previous chord. That separates C6 from Am7 and Fm6 from Dø7. A short note moving by step over held notes is labeled as a passing or neighbor tone instead of creating a new chord. Chord symbols already in the score are trusted, which is also how you correct a wrong label: add or fix the symbol in MuseScore and re-upload.
+Generic chord detection (e.g. `music21`'s `Chord.root()`, or MuseScore's Chord Identifier plugins) stacks thirds and ignores the bass, so C-E-G-A is always "Am7". This tool scores each candidate chord against barbershop conventions instead: the bass usually sings the root or 5th, the barbershop 7th is the most common chord, the key, and continuity with the previous chord. That separates C6 from Am7 and Fm6 from Dø7. A short note moving by step over held notes is labeled as a passing or neighbor tone instead of creating a new chord. Chord symbols already in the score are trusted, which is also how you correct a wrong label: add or fix the symbol in MuseScore and re-upload. A symbol counts for its whole bar, and after that for as long as the notes fit it.
 
 Known limitations:
 
@@ -71,10 +72,13 @@ src/
   pdf_parser.py         # PDF → MusicXML (Audiveris OMR)
   score_processor.py    # Score parsing, transposition, MIDI generation (music21)
   voices.py             # Split 2-/4-staff scores into Tenor/Lead/Baritone/Bass
+  playback.py           # Order the bars are sung in (repeats, endings, D.S./D.C.)
   chord_analysis.py     # Barbershop-aware chord ID + chord-member label per voice
   annotate.py           # Chord symbols + role labels into a study score
   audio_generator.py    # MIDI → WAV/MP3 (FluidSynth or sine synthesis fallback)
 ```
+
+See [docs/ideal-design.md](docs/ideal-design.md) for where this should go, and known limits.
 
 ## Dependencies
 
