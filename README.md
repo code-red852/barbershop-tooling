@@ -17,7 +17,18 @@ A web tool for barbershop quartets to generate per-part learning tracks from she
 
 ## How the chord labeling works (and where it goes wrong)
 
-Generic chord detection (e.g. `music21`'s `Chord.root()`, or MuseScore's Chord Identifier plugins) stacks thirds and ignores the bass, so C-E-G-A is always "Am7". This tool scores each candidate chord against barbershop conventions instead: the bass usually sings the root or 5th, the barbershop 7th is the most common chord, the key, and continuity with the previous chord. That separates C6 from Am7 and Fm6 from Dø7. A short note moving by step over held notes is labeled as a passing or neighbor tone instead of creating a new chord. Chord symbols already in the score are trusted, which is also how you correct a wrong label: add or fix the symbol in MuseScore and re-upload. A symbol counts for its whole bar, and after that for as long as the notes fit it.
+Generic chord detection (e.g. `music21`'s `Chord.root()`, or MuseScore's Chord Identifier plugins) stacks thirds and ignores the bass, so C-E-G-A is always "Am7". This tool scores each candidate chord against barbershop conventions instead: the bass usually sings the root or 5th, the barbershop 7th is the most common chord, the key, and continuity with the previous chord. That separates C6 from Am7 and Fm6 from Dø7. A short note moving by step over held notes is labeled as a passing or neighbor tone instead of creating a new chord. So is a note that is held over and then falls into the chord (a suspension), and so are two parts passing together through a chord that the others keep. Chord symbols already in the score are trusted, which is also how you correct a wrong label: add or fix the symbol in MuseScore and re-upload. A symbol counts for its whole bar, and after that for as long as the notes fit it.
+
+### How accurate is it?
+
+`python tools/chord_accuracy.py` compares the labels with known answers, counted in beats:
+
+| Test music | Chord name right | Part label right | Chord name right where nothing is flagged |
+|---|---|---|---|
+| 19 Bach chorales, chords named by published analysts | 85% | 87% | 88% |
+| 20 made-up barbershop songs, chords chosen by the program | 94% | 97% | 97% |
+
+Neither is a real barbershop chart: no free collection of those with named chords was found. Bach uses more plain triads and passing notes, and the made-up songs are tidier than real ones, so use the figures to compare versions of the code. Both start from clean notation, so misread PDFs are not counted. Part of the gap is a matter of naming: with the bass on F, the notes F-A-C-D are called F6 here and Dm7 by the Bach analysts.
 
 Known limitations:
 
@@ -33,7 +44,8 @@ Known limitations:
 - **More than two notes on a staff.** Each part takes the highest or lowest note, and the bars are listed.
 - **A misread key signature shifts every chord name.** The key used is shown at the top of the results.
 - The "bass sings the root" convention will sometimes disagree with what the arranger meant. Truly ambiguous chords are flagged with `?`.
-- Swipes, echoes, and two parts moving in parallel passing tones are only partly handled.
+- Swipes and echoes are only partly handled.
+- A 9th chord sung without its root is named from the notes that are there.
 - Key changes are taken from key signatures; implied modulations without one are not detected.
 
 ## Quick Start

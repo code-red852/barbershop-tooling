@@ -185,3 +185,43 @@ def test_flat_key_spelling():
     split = split_voices(build_score(homophonic([("F4", "D4", "A-3", "B-2", 4)]), key_sharps=-2))
     sl = analyze_harmony(split, key.Key("B-")).slices[0]
     assert sl.symbol == "Bb7"
+
+
+def test_suspension_is_named_for_the_chord_it_falls_into():
+    # The lead holds C over a G7 and falls to B: a G7 all along, not G7sus4.
+    analysis = analyze({
+        "Tenor": [("E4", 2), ("D4", 2)],
+        "Lead": [("C4", 2), ("C4", 1), ("B3", 1)],
+        "Baritone": [("G3", 2), ("F3", 2)],
+        "Bass": [("C3", 2), ("G2", 2)],
+    })
+    assert [s.symbol for s in analysis.slices] == ["C", "G7", "G7"]
+    assert [s.roles["Lead"] for s in analysis.slices] == ["R", "x", "3"]
+    assert analysis.flagged() == []
+
+
+def test_fourth_that_does_not_resolve_stays_a_sus_chord():
+    assert one_chord("G4", "F4", "C4", "C3").symbol == "Csus4"
+
+
+def test_two_voices_passing_together_keep_the_chord():
+    # Tenor and bass pass through D and D between C and C/E.
+    analysis = analyze({
+        "Tenor": [("E4", 1), ("F4", 1), ("G4", 2)],
+        "Lead": [("C4", 4)],
+        "Baritone": [("G3", 4)],
+        "Bass": [("C3", 1), ("D3", 1), ("E3", 2)],
+    })
+    assert [s.symbol for s in analysis.slices] == ["C", "C", "C"]
+    assert [s.roles["Bass"] for s in analysis.slices] == ["R", "p", "3"]
+
+
+def test_bass_stepping_down_through_the_seventh_is_the_seventh():
+    analysis = analyze({
+        "Tenor": [("D4", 2), ("E4", 2)],
+        "Lead": [("B3", 2), ("C4", 2)],
+        "Baritone": [("G3", 4)],
+        "Bass": [("G3", 1), ("F3", 1), ("E3", 2)],
+    })
+    assert [s.symbol for s in analysis.slices] == ["G", "G7", "C"]
+    assert analysis.labels["Bass"][1.0] == "7"
