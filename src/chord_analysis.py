@@ -89,8 +89,13 @@ _MISSING_TONE_PENALTY = 0.25
 _CONTINUITY_BONUS = 0.15
 _NCT_PENALTY = 0.2
 _NCT_SHAPE_BONUS = 0.1
+_NCT_BREAKS_CHORD_PENALTY = 0.4
 _AMBIGUITY_MARGIN = 0.2
 _UNUSUAL_SCORE = 0.5
+
+# Chords that barbershop hardly uses for their own sake: they mostly turn up
+# while a voice is on its way to a note of a plainer chord.
+_PASSING_CHORDS = frozenset({"sus4", "7sus4", "add9", "major 7th", "open 5th"})
 
 NCT_LABELS = {"p": "passing tone", "n": "neighbor tone", "x": "non-chord tone"}
 
@@ -298,9 +303,17 @@ class _Option:
     score: float
     root_pc: int
     chord_type: ChordType
-    nct_voice: str | None = None
-    nct_kind: str | None = None
+    ncts: dict[str, str] = field(default_factory=dict)  # voice -> kind of non-chord tone
     source: str = "analysis"
+    explained: bool = False  # the notes that follow confirm the non-chord tones
+
+    @property
+    def key(self) -> tuple[int, str]:
+        return self.root_pc, self.chord_type.name
+
+    def is_complete(self, pcs: set[int]) -> bool:
+        """Whether every note is a chord tone and no chord tone is missing."""
+        return {(pc - self.root_pc) % 12 for pc in pcs} == set(self.chord_type.tones)
 
 
 def _fit(root: int, ct: ChordType, pcs: set[int], bass_pc: int | None,
@@ -412,9 +425,10 @@ def _analyze_slice(t0, t1, measure, beat, key_ctx, sounding: dict[str, _Seg],
     options = _candidates(pcs, bass, key_ctx, prev_key)
     if prev_count > len(sounding) or not options:
         held = _carry(prev, pcs, bass, key_ctx)
-        held_key = held and (held.root_pc, held.chord_type.name)
-        if held and all((o.root_pc, o.chord_type.name) != held_key for o in options):
+        if held and all(o.key != held.key for o in options):
             options.append(held)
+
+    stands = any(o.is_complete(pcs) and o.chord_type.name not in _PASSING_CHORDS for o in options)
 
     # Try reading one moving voice as a passing/neighbor tone over the others.
     for v, seg in sounding.items():
@@ -436,17 +450,23 @@ def _analyze_slice(t0, t1, measure, beat, key_ctx, sounding: dict[str, _Seg],
         if not rem:
             continue
         best_rem = max(rem, key=lambda o: o.score)
-        bonus = _NCT_SHAPE_BONUS if kind in ("p", "n") else 0.0
-        options.append(_Option(best_rem.score - _NCT_PENALTY + bonus, best_rem.root_pc,
-                               best_rem.chord_type, v, kind, best_rem.source))
+        score = best_rem.score - _NCT_PENALTY + (_NCT_SHAPE_BONUS if kind in ("p", "n") else 0.0)
+        if stands and not best_rem.is_complete(rem_pcs):
+            # The four notes are a whole chord; without this one they are not.
+            score -= _NCT_BREAKS_CHORD_PENALTY
+        if any(o.root_pc == best_rem.root_pc and o.chord_type.dominant and o.is_complete(pcs) for o in options):
+            continue  # a 7th that passes by is still the chord's 7th
+        options.append(_Option(score, best_rem.root_pc, best_rem.chord_type, {v: kind}, best_rem.source))
+
+    if not options or max(options, key=lambda o: o.score).chord_type.name in _PASSING_CHORDS:
+        options += _resolving(sounding, segments, bass, key_ctx, prev, prev_key)
 
     if not options:
         return _fallback_slice(t0, t1, measure, beat, pitches, key_ctx), False
 
     options.sort(key=_preference(bass))
     best = options[0]
-    best_key = (best.root_pc, best.chord_type.name)
-    rival = next((o for o in options[1:] if (o.root_pc, o.chord_type.name) != best_key), None)
+    rival = next((o for o in options[1:] if o.key != best.key), None)
 
     if rival is not None and best.score - rival.score < _AMBIGUITY_MARGIN:
         # Only a problem for singers if someone's role differs between readings.
@@ -458,17 +478,65 @@ def _analyze_slice(t0, t1, measure, beat, key_ctx, sounding: dict[str, _Seg],
             return make(best, "low", reason, doubtful), False
     if best.score < _UNUSUAL_SCORE:
         return make(best, "low", f"unusual chord ({best.chord_type.name})"), False
-    if best.nct_voice and best_key != prev_key:
-        reason = f"guessed {best.nct_voice}'s note is a {NCT_LABELS[best.nct_kind]}"
+    if best.ncts and not best.explained and best.key != prev_key:
+        [(voice, kind)] = best.ncts.items()
+        reason = f"guessed {voice}'s note is a {NCT_LABELS[kind]}"
         return make(best, "low", reason), False
     return make(best), False
+
+
+def _resolving(sounding: dict[str, _Seg], segments: dict[str, list[_Seg]], bass, key_ctx,
+               prev: HarmonySlice | None, prev_key) -> list[_Option]:
+    """Readings in which one or two voices are on their way to a chord tone.
+
+    Two patterns, each confirmed by the notes that follow:
+
+    * a suspension: one voice falls by step into the chord the others sing
+      (a 4th to the 3rd, a 9th to the root);
+    * two voices passing together through a chord the others keep.
+    """
+    out = []
+    for v, seg in sounding.items():
+        after = _next_note(segments[v], seg)
+        if after is None or not 0 < seg.pitch.ps - after.pitch.ps <= 2:
+            continue
+        others = {u: s for u, s in sounding.items() if u != v}
+        later = {u: x for u, segs in segments.items() if u in others for x in [_sounding_at(segs, seg.end)] if x}
+        goal = {s.pitch.pitchClass for s in others.values()} | {after.pitch.pitchClass}
+        then = {s.pitch.pitchClass for s in later.values()} | {after.pitch.pitchClass}
+        resolved_bass = after.pitch.pitchClass if v == "Bass" else bass
+        for o in _candidates(goal, resolved_bass, key_ctx, prev_key):
+            tones = {(o.root_pc + r) % 12 for r in o.chord_type.tones}
+            if o.chord_type.name in _PASSING_CHORDS or seg.pitch.pitchClass in tones or not then <= tones:
+                continue
+            out.append(_Option(o.score - _NCT_SHAPE_BONUS, o.root_pc, o.chord_type,
+                               {v: _nct_kind(segments[v], seg) or "x"}, explained=True))
+
+    if prev is not None and prev.chord_type is not None and len(sounding) == 4:
+        tones = {(prev.root.pitchClass + r) % 12 for r in prev.chord_type.tones}
+        movers = {v: _nct_kind(segments[v], seg) for v, seg in sounding.items()
+                  if seg.pitch.pitchClass not in tones}
+        if len(movers) == 2 and set(movers.values()) <= {"p", "n"}:
+            arrivals = [_next_note(segments[v], sounding[v]) for v in movers]
+            if all(a.pitch.pitchClass in tones for a in arrivals):
+                stay = {s.pitch.pitchClass for v, s in sounding.items() if v not in movers}
+                held = _carry(prev, stay, None, key_ctx)
+                if held:
+                    out.append(_Option(held.score, held.root_pc, held.chord_type, movers, "held", explained=True))
+    return out
+
+
+def _next_note(segs: list[_Seg], seg: _Seg) -> _Seg | None:
+    """The note a voice moves to with no rest in between."""
+    after = segs[seg.index + 1] if seg.index + 1 < len(segs) else None
+    return after if after and abs(after.start - seg.end) < _EPS else None
 
 
 def _roles_for(opt: _Option, pitches: dict[str, m21pitch.Pitch]) -> dict[str, str]:
     roles = {}
     for v, p in pitches.items():
-        if v == opt.nct_voice:
-            roles[v] = opt.nct_kind
+        if v in opt.ncts:
+            roles[v] = opt.ncts[v]
         else:
             rel = (p.pitchClass - opt.root_pc) % 12
             roles[v] = opt.chord_type.tones.get(rel, _GENERIC_ROLE[rel])
