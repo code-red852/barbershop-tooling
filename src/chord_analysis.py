@@ -111,19 +111,25 @@ class HarmonySlice:
     pitches: dict[str, m21pitch.Pitch]      # sounding pitch per voice
     roles: dict[str, str]                   # chord member per sounding voice
     doubtful: frozenset[str] = frozenset()  # voices whose role may be wrong
+    written: str = ""                       # suffix as written, for a symbol of no known type
+
+    @property
+    def suffix(self) -> str:
+        if self.chord_type is not None:
+            return self.chord_type.suffix
+        return self.written or "?"
 
     @property
     def symbol(self) -> str:
         if self.root is None:
             return "N.C."
-        suffix = self.chord_type.suffix if self.chord_type else "?"
-        return _display_name(self.root) + suffix
+        return _display_name(self.root) + self.suffix
 
     @property
     def chord_key(self) -> tuple | None:
         if self.root is None:
             return None
-        return (self.root.pitchClass, self.chord_type.name if self.chord_type else "?")
+        return (self.root.pitchClass, self.chord_type.name if self.chord_type else self.suffix)
 
     @property
     def where(self) -> str:
@@ -172,6 +178,7 @@ def analyze_harmony(split: VoiceSplit, key_hint: m21key.Key | None = None,
     locator = _Locator(split.parts[voices[0]], key_hint) if voices else None
     symbols = split.chord_symbols if use_score_symbols else []
     symbol_offsets = [o for o, _ in symbols]
+    ended_symbol = -1  # index of the last written symbol the music has moved on from
 
     boundaries = sorted({round(t, 6) for segs in segments.values()
                          for s in segs for t in (s.start, s.end)})
@@ -187,8 +194,12 @@ def analyze_harmony(split: VoiceSplit, key_hint: m21key.Key | None = None,
         measure, beat, key_ctx = locator.locate(t0) if locator else (None, 1.0, None)
         pitches = {v: seg.pitch for v, seg in sounding.items()}
 
-        symbol = _symbol_at(symbols, symbol_offsets, t0)
-        if symbol is not None:
+        current = _symbol_at(symbol_offsets, t0)
+        if current > ended_symbol and _has_moved_on(symbols[current][1], pitches, locator,
+                                                    symbol_offsets[current], t0):
+            ended_symbol = current
+        if current > ended_symbol:
+            symbol = symbols[current][1]
             sl = _slice_from_symbol(symbol, t0, t1, measure, beat, pitches)
         else:
             sl, needs_next = _analyze_slice(t0, t1, measure, beat, key_ctx, sounding,
@@ -267,8 +278,11 @@ class _Locator:
         self.starts = [r[0] for r in self.rows]
         self.key_hint = key_hint
 
+    def bar_index(self, t: float) -> int:
+        return bisect.bisect_right(self.starts, t + _EPS) - 1
+
     def locate(self, t: float):
-        i = bisect.bisect_right(self.starts, t + _EPS) - 1
+        i = self.bar_index(t)
         if i < 0:
             return None, 1.0, self.key_hint
         start, number, pad, beat_len, k = self.rows[i]
@@ -312,6 +326,15 @@ def _fit(root: int, ct: ChordType, pcs: set[int], bass_pc: int | None,
     return score
 
 
+def _preference(bass_pc: int | None):
+    """Best score first; ties go to the root nearest above the bass.
+
+    Without a rule of its own a tie falls to whichever pitch class has the
+    lower number, and the same chord reads differently after transposing.
+    """
+    return lambda o: (-round(o.score, 6), (o.root_pc - (bass_pc or 0)) % 12)
+
+
 def _candidates(pcs: set[int], bass_pc: int | None, key_ctx, prev_key) -> list[_Option]:
     out = []
     for root in pcs:  # every template includes its root
@@ -319,7 +342,7 @@ def _candidates(pcs: set[int], bass_pc: int | None, key_ctx, prev_key) -> list[_
             s = _fit(root, ct, pcs, bass_pc, key_ctx, prev_key)
             if s is not None:
                 out.append(_Option(s, root, ct))
-    out.sort(key=lambda o: -o.score)
+    out.sort(key=_preference(bass_pc))
     return out
 
 
@@ -420,7 +443,7 @@ def _analyze_slice(t0, t1, measure, beat, key_ctx, sounding: dict[str, _Seg],
     if not options:
         return _fallback_slice(t0, t1, measure, beat, pitches, key_ctx), False
 
-    options.sort(key=lambda o: -o.score)
+    options.sort(key=_preference(bass))
     best = options[0]
     best_key = (best.root_pc, best.chord_type.name)
     rival = next((o for o in options[1:] if (o.root_pc, o.chord_type.name) != best_key), None)
@@ -482,9 +505,26 @@ def _resolve_from_next(slices: list[HarmonySlice], pending: list[int]) -> None:
 # Chord symbols already in the score
 # --------------------------------------------------------------------------
 
-def _symbol_at(symbols, offsets, t):
-    i = bisect.bisect_right(offsets, t + _EPS) - 1
-    return symbols[i][1] if i >= 0 else None
+def _symbol_at(offsets: list[float], t: float) -> int:
+    """Index of the last symbol written at or before ``t``, -1 if there is none."""
+    return bisect.bisect_right(offsets, t + _EPS) - 1
+
+
+def _has_moved_on(cs: m21harmony.ChordSymbol, pitches, locator: _Locator,
+                  written_at: float, t: float) -> bool:
+    """Whether the harmony has left a chord that was written in an earlier bar.
+
+    A symbol rules its own bar whatever the notes say: that is how a singer
+    corrects a label.  After that it holds only while the notes still belong
+    to it, so a few symbols in an otherwise unmarked score (one correction,
+    say) don't rename everything up to the next one.
+    """
+    if locator.bar_index(written_at) == locator.bar_index(t):
+        return False
+    if isinstance(cs, m21harmony.NoChord) or cs.root() is None:
+        return len({p.pitchClass for p in pitches.values()}) > 1
+    tones = {p.pitchClass for p in cs.pitches}
+    return not {p.pitchClass for p in pitches.values()} <= tones
 
 
 def _slice_from_symbol(cs: m21harmony.ChordSymbol, t0, t1, measure, beat, pitches) -> HarmonySlice:
@@ -501,7 +541,15 @@ def _slice_from_symbol(cs: m21harmony.ChordSymbol, t0, t1, measure, beat, pitche
     for v, p in pitches.items():
         r = (p.pitchClass - root.pitchClass) % 12
         roles[v] = ct.tones.get(r, "x") if ct else _GENERIC_ROLE[r]
-    return HarmonySlice(t0, t1 - t0, measure, beat, root, ct, "high", "", "score symbol", pitches, roles)
+    written = "" if ct else _written_suffix(cs)
+    return HarmonySlice(t0, t1 - t0, measure, beat, root, ct, "high", "", "score symbol", pitches,
+                        roles, written=written)
+
+
+def _written_suffix(cs: m21harmony.ChordSymbol) -> str:
+    """The arranger's own text after the root, e.g. "maj9"."""
+    figure = (cs.figure or "").split("/")[0]
+    return cs.chordKindStr or figure.removeprefix(cs.root().name)
 
 
 # --------------------------------------------------------------------------

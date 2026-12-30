@@ -20,11 +20,11 @@ from __future__ import annotations
 import copy
 from fractions import Fraction
 
-from music21 import (articulations, clef, dynamics, expressions, harmony, key, layout,
+from music21 import (articulations, bar, clef, dynamics, expressions, harmony, key, layout,
                      metadata, meter, note, spanner, stream)
 
 from src.chord_analysis import HarmonyAnalysis, HarmonySlice
-from src.voices import VoiceSplit
+from src.voices import VoiceSplit, copy_endings
 
 LEGEND = (
     "R root · 3 third · 5 fifth · 7 seventh · 6 sixth · 9 ninth · "
@@ -222,11 +222,14 @@ def _bar_spans(parts: list[stream.Part], pickup: bool = False) -> list[float]:
     misread dot).  Engraving needs every voice of a bar to last exactly as
     long, or the parts drift apart for the rest of the piece.  A bar is as
     long as its time signature says, unless every part agrees it is shorter
-    (a pickup, a final bar, a bar split across systems).
+    and there is a reason for it: a pickup, a final bar, or a bar split in
+    two.  Any other short bar is filled up with rests; LilyPond's importer
+    would do that anyway, and the chord names have to match.
     """
     per_part = [list(p.getElementsByClass(stream.Measure)) for p in parts]
     count = min(len(ms) for ms in per_part)
-    spans = []
+    agreed = []  # the length all parts agree on, None if they don't
+    nominals = []
     for i in range(count):
         ends = [_content_end(ms[i]) for ms in per_part]
         try:
@@ -234,8 +237,15 @@ def _bar_spans(parts: list[stream.Part], pickup: bool = False) -> list[float]:
         except Exception:
             nominal = max(ends)
         short = all(e < nominal - 1e-6 for e in ends)
-        if short and (max(ends) - min(ends) < 1e-6 or (i == 0 and pickup)):
-            spans.append(max(ends))
+        same = max(ends) - min(ends) < 1e-6 or (i == 0 and pickup)
+        agreed.append(max(ends) if short and same else None)
+        nominals.append(nominal)
+    spans = []
+    for i, (length, nominal) in enumerate(zip(agreed, nominals)):
+        edge = i in (0, count - 1)
+        halves = [agreed[j] for j in (i - 1, i + 1) if 0 <= j < count and agreed[j] is not None]
+        if length is not None and (edge or any(abs(length + h - nominal) < 1e-6 for h in halves)):
+            spans.append(length)
         else:
             spans.append(nominal)
     return spans
@@ -283,10 +293,12 @@ def _combine(upper: stream.Part, lower: stream.Part, name: str, staff_clef,
     staff = stream.Part()
     staff.partName = name
     staff.partAbbreviation = {"Tenor / Lead": "T/L", "Bari / Bass": "Br/Bs"}.get(name, name)
-    lower_measures = {m.number: m for m in lower.getElementsByClass(stream.Measure)}
+    # Paired by position: numbers repeat when a bar is split ("2" and "X1") or
+    # numbering restarts, and then the wrong bar would land under the Tenor.
+    lower_measures = list(lower.getElementsByClass(stream.Measure))
     current: dict = {}
     for i, mu in enumerate(upper.getElementsByClass(stream.Measure)):
-        ml = lower_measures.get(mu.number)
+        ml = lower_measures[i] if i < len(lower_measures) else None
         m = stream.Measure(number=mu.number)
         m.numberSuffix = mu.numberSuffix
         m.paddingLeft, m.paddingRight = mu.paddingLeft, mu.paddingRight
@@ -303,7 +315,7 @@ def _combine(upper: stream.Part, lower: stream.Part, name: str, staff_clef,
         # Key, time, tempo, text: from the upper part only, so nothing doubles.
         # OMR clefs are dropped: barbershop staves don't change clef, and a
         # misread one put the bass staff in treble clef.
-        for e in mu.getElementsNotOfClass([note.GeneralNote, clef.Clef]):
+        for e in mu.getElementsNotOfClass([note.GeneralNote, clef.Clef, bar.Barline]):
             sig = _signature(e)
             if sig is not None:
                 # OMR re-reads the key/time at every system; a repeat engraves
@@ -323,6 +335,7 @@ def _combine(upper: stream.Part, lower: stream.Part, name: str, staff_clef,
                 v.insert(off, c)
             m.insert(0, v)
         staff.insert(start, m)
+    copy_endings(upper, staff)
     return staff
 
 
@@ -339,15 +352,15 @@ def _add_chord_symbols(top: stream.Part, analysis: HarmonyAnalysis,
         local = round(at - float(m.offset), 6)
         if local >= float(m.duration.quarterLength) - 1e-6 and m is not measures[-1]:
             continue  # in the part of an overfull OMR bar that isn't engraved
-        if (m.number, local) in placed:
+        if (id(m), local) in placed:
             continue
-        placed.add((m.number, local))
+        placed.add((id(m), local))
         if sl.root is None:
             if first:  # no "N.C." before the first chord; pickups are obviously unaccompanied
                 continue
             symbol = harmony.NoChord()
         elif sl.chord_type is None:
-            # Unrecognized: best guess, already ending in "?".
+            # No known type: the arranger's own text, or a best guess ending in "?".
             symbol = expressions.TextExpression(sl.symbol)
             symbol.placement = "above"
         elif sl.chord_type.name == "open 5th":
@@ -414,8 +427,7 @@ def _ly_chord(sl: HarmonySlice, dur: str) -> str:
     if sl.chord_type is not None and sl.chord_type.name in _LY_MODIFIER:
         return root + dur + _LY_MODIFIER[sl.chord_type.name]
     # Text-only names (open 5th, add9, unrecognized "Bb?"), same font as the rest.
-    suffix = sl.chord_type.suffix if sl.chord_type is not None else "?"
-    return f"\\once \\override ChordName.text = {_ly_markup(sl.root, suffix)} {root}{dur}"
+    return f"\\once \\override ChordName.text = {_ly_markup(sl.root, sl.suffix)} {root}{dur}"
 
 
 def _ly_markup(root, suffix: str) -> str:
@@ -425,5 +437,6 @@ def _ly_markup(root, suffix: str) -> str:
     if accidental:
         parts.append(f"\\fontsize #-2 \\raise #0.6{accidental}")
     if suffix:
-        parts.append(f'"{suffix}"')
+        text = suffix.replace("\\", "\\\\").replace('"', '\\"')
+        parts.append(f'"{text}"')
     return "\\markup \\concat { " + " ".join(parts) + " }"

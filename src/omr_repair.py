@@ -1,5 +1,7 @@
 """Repairs for structural OMR mistakes that the rest of the pipeline can't see.
 
+``repair_omr`` runs them all.
+
 Audiveris sometimes reads the two staves of one system as two separate
 one-staff systems, typically on the first system, where the part names
 ("Tenor / Lead", "Bari / Bass") sit next to the bracket.  It then writes
@@ -14,6 +16,82 @@ import copy
 
 from music21 import clef, layout, meter, spanner, stream
 from music21 import key as m21key
+
+from .playback import drop_stray_endings
+
+
+def is_from_omr(score: stream.Score) -> bool:
+    """Whether Audiveris wrote the score, whichever way it reached the app."""
+    software = score.metadata.software if score.metadata else ()
+    return any("Audiveris" in name for name in software)
+
+
+def repair_omr(score: stream.Score) -> list[str]:
+    """Undo the structural misreads we can recognize; one message per repair."""
+    return rejoin_moved_staves(score) + merge_split_systems(score) + drop_stray_endings(score) \
+        + drop_octave_signs(score)
+
+
+def drop_octave_signs(score: stream.Score) -> list[str]:
+    """Remove 8va/8vb lines, which voices never have.
+
+    Audiveris takes the small 8 under the tenor clef, or a dashed slur, for
+    one.  If the line begins and ends in the same bar it has moved the notes
+    there by the octave, so they go back.  Longer lines moved nothing.
+    """
+    bars = set()
+    for part in score.parts:
+        for line in list(part.recurse().getElementsByClass(spanner.Ottava)):
+            notes = [e for e in line.getSpannedElements() if e.isNote or e.isChord]
+            numbers = {e.measureNumber for e in notes}
+            if len(numbers) == 1:
+                bars |= numbers
+                octaves = 1 if line.shiftMagnitude() == 8 else 2
+                back = 12 * octaves * (-1 if line.shiftDirection() == "up" else 1)
+                for e in notes:
+                    e.transpose(back, inPlace=True)
+            line.activeSite.remove(line)
+    if not bars:
+        return []
+    return [f"Ignored octave signs that OMR saw in bars {', '.join(map(str, sorted(bars)))} "
+            "and put the notes back in their octave."]
+
+
+def rejoin_moved_staves(score: stream.Score) -> list[str]:
+    """Put back a pair of staves that OMR continued as a new pair.
+
+    When a page is spaced differently, Audiveris can take its two staves for
+    two more instruments: four parts, of which only two ever have notes at a
+    time.  Read as a 4-staff score, that gives each singer half a song.
+    """
+    parts = list(score.parts)
+    if len(parts) != 4:
+        return []
+    measures = [list(p.getElementsByClass(stream.Measure)) for p in parts]
+    count = len(measures[0])
+    if any(len(ms) != count for ms in measures):
+        return []
+    sung = [{i for i in range(count) if measures[p][i].recurse().notes} for p in range(4)]
+    first, second = sung[0] | sung[1], sung[2] | sung[3]
+    if not all(sung) or first & second:
+        return []
+    # Same clefs in both pairs, or they aren't the same two staves.
+    signs = [getattr(_clef_at(measures[p], max(sung[p])), "sign", None) for p in range(4)]
+    if None in signs or signs[:2] != signs[2:]:
+        return []
+
+    keep, extra = ((0, 1), (2, 3)) if min(first) < min(second) else ((2, 3), (0, 1))
+    moved = sorted(second if keep == (0, 1) else first)
+    for home, away in zip(keep, extra):
+        for i in moved:
+            new = copy.deepcopy(measures[away][i])
+            new.number = measures[home][i].number
+            measures[home][i] = new
+        _rebuild(parts[home], measures[home], 0, after=count)
+        score.remove(parts[away])
+    numbers = [measures[keep[0]][i].number for i in (moved[0], moved[-1])]
+    return [f"OMR read bars {numbers[0]}–{numbers[1]} as two more staves; "
+            "put them back on the two staves they continue."]
 
 
 def merge_split_systems(score: stream.Score) -> list[str]:
