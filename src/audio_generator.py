@@ -2,7 +2,6 @@
 
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 import mido
@@ -33,7 +32,7 @@ def midi_to_wav_fluidsynth(midi_path: str, output_path: str | None = None) -> Pa
         return None
 
     if output_path is None:
-        output_path = tempfile.mktemp(suffix=".wav", prefix="barbershop_audio_")
+        output_path = Path(midi_path).with_suffix(".wav")
 
     result = subprocess.run(
         [
@@ -56,23 +55,24 @@ def midi_to_wav_fluidsynth(midi_path: str, output_path: str | None = None) -> Pa
 def midi_to_wav_sine(midi_path: str, output_path: str | None = None) -> Path:
     """Fallback: synthesize MIDI to WAV using sine waves."""
     if output_path is None:
-        output_path = tempfile.mktemp(suffix=".wav", prefix="barbershop_sine_")
+        output_path = Path(midi_path).with_suffix(".wav")
 
     mid = mido.MidiFile(str(midi_path))
     sample_rate = 44100
     duration = mid.length + 1.0
     samples = np.zeros(int(sample_rate * duration))
 
-    active_notes = {}
+    # Keyed by channel too: two parts can hold the same pitch at once.
+    active_notes: dict[tuple[int, int], tuple[float, int]] = {}
     current_time = 0.0
 
     for msg in mid:
         current_time += msg.time
         if msg.type == "note_on" and msg.velocity > 0:
-            active_notes[msg.note] = current_time
+            active_notes[msg.channel, msg.note] = (current_time, msg.velocity)
         elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
-            if msg.note in active_notes:
-                start = active_notes.pop(msg.note)
+            if (msg.channel, msg.note) in active_notes:
+                start, velocity = active_notes.pop((msg.channel, msg.note))
                 freq = 440.0 * (2.0 ** ((msg.note - 69) / 12.0))
                 start_sample = int(start * sample_rate)
                 end_sample = int(current_time * sample_rate)
@@ -90,7 +90,7 @@ def midi_to_wav_sine(midi_path: str, output_path: str | None = None) -> Path:
                     envelope[:attack] = np.linspace(0, 1, attack)
                 if release > 0:
                     envelope[-release:] = np.linspace(1, 0, release)
-                wave *= envelope * 0.3
+                wave *= envelope * 0.3 * velocity / 100
                 end_idx = min(start_sample + len(wave), len(samples))
                 samples[start_sample:end_idx] += wave[: end_idx - start_sample]
 
@@ -139,5 +139,6 @@ def wav_to_mp3(wav_path: Path) -> Path:
         audio = AudioSegment.from_wav(str(wav_path))
         audio.export(str(mp3_path), format="mp3")
         return mp3_path
-    except Exception:
-        return wav_path
+    except Exception as e:
+        # Not the WAV under an .mp3 name: players would refuse it.
+        raise RuntimeError(f"MP3 conversion failed; use WAV instead ({e})") from e

@@ -7,10 +7,14 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .omr_install import find_audiveris, omr_environment
+
 # Audiveris log lines we rely on (stable across 5.x releases).
 _INVALID_SHEET = re.compile(r"Sheet \S*#(\d+) flagged as invalid")
 _SHEET_COUNT = re.compile(r"\b(\d+) sheets? in ")
 _TIMEOUT_S = 600
+# "D.S. al Coda", "D.C.", "Da Capo al Fine"... as printed in a score.
+_JUMP_TEXT = re.compile(r"(?:\bD ?\. ?[SC] ?\.|\bDa Capo\b|\bDal Segno\b)(?: al (?:Coda|Fine)\b)?", re.IGNORECASE)
 
 
 @dataclass
@@ -18,10 +22,12 @@ class OmrResult:
     path: Path
     # 1-based PDF pages Audiveris found no music on (cover, notes pages...).
     skipped_pages: list[int] = field(default_factory=list)
+    # The D.S. or D.C. printed in the PDF, "" if none was found.
+    printed_jump: str = ""
 
 
 def check_audiveris_installed() -> bool:
-    return shutil.which("audiveris") is not None
+    return find_audiveris() is not None
 
 
 def pdf_to_musicxml(pdf_path: str, output_dir: str | None = None) -> Path:
@@ -71,15 +77,31 @@ def run_omr(pdf_path: str, output_dir: str | None = None) -> OmrResult:
                 f"{_summarize(result.stdout + chr(10) + result.stderr)}"
             )
 
-    return OmrResult(mxl, skipped)
+    return OmrResult(mxl, skipped, printed_jump(pdf_path))
+
+
+def printed_jump(pdf_path: Path) -> str:
+    """The D.S. or D.C. instruction in the PDF's own text ("" if there's none).
+
+    Audiveris often drops these words and their signs, and the tracks then
+    follow the wrong route without anything looking odd.  Scans have no text.
+    """
+    try:
+        # Raw order keeps words together that are set letter by letter.
+        result = subprocess.run(["pdftotext", "-raw", str(pdf_path), "-"],
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    found = _JUMP_TEXT.search(" ".join(result.stdout.split()))
+    return found.group(0) if found else ""
 
 
 def _run_audiveris(pdf_path: Path, output_dir: Path, sheets: list[int] | None = None):
-    cmd = ["audiveris", "-batch", "-export"]
+    cmd = [find_audiveris() or "audiveris", "-batch", "-export"]
     if sheets:
         cmd += ["-sheets", *_sheet_ranges(sheets)]
     cmd += ["-output", str(output_dir), str(pdf_path)]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT_S)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT_S, env=omr_environment())
 
 
 def _find_output(output_dir: Path) -> Path | None:
