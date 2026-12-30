@@ -21,6 +21,7 @@ from src.score_processor import (
     generate_learning_tracks,
     score_to_musicxml,
     score_to_pdf,
+    score_title,
 )
 from src.audio_generator import midi_to_audio
 from src.voices import split_voices
@@ -174,8 +175,7 @@ def _parse_score(path: Path):
             # OMR output has no title; the file name beats "Untitled" on exports.
             if score.metadata is None:
                 score.insert(0, metadata.Metadata())
-            if not score.metadata.title or score.metadata.title.startswith("Music21"):
-                score.metadata.title = Path(path).stem.replace("_", " ")
+            score.metadata.title = score_title(score, path)
             st.success("Score loaded successfully!")
             if is_from_omr(score):
                 for message in repair_omr(score):

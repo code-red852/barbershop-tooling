@@ -73,6 +73,27 @@ def _is_junk_movement_name(name: str | None, file_path) -> bool:
             or _FILE_NAME.fullmatch(name) is not None)
 
 
+def score_title(score: stream.Score, file_path) -> str:
+    """The title to give an uploaded score: its own, else its movement title,
+    else the file name.
+
+    MuseScore keeps a title carried over from an import as the movement title
+    alone. A movement title that is just the file's name (OMR output may name
+    the movement after the file) gets the file name's spaced-out form.
+    """
+    from music21 import defaults
+
+    md = score.metadata
+    title = md.title if md is not None else None
+    if title and not title.startswith(defaults.author):  # "Music21", "Music21 Fragment"
+        return title
+    stem = Path(file_path).stem
+    movement = (md.movementName or "").strip() if md is not None else ""
+    if movement and movement not in (stem, stem.replace("_", " ")):
+        return movement
+    return stem.replace("_", " ")
+
+
 def identify_parts(score: stream.Score) -> dict[str, stream.Part]:
     """Map the score to barbershop voices (Tenor, Lead, Baritone, Bass).
 
